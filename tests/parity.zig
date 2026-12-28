@@ -1,0 +1,160 @@
+const std = @import("std");
+const fx = @import("effect");
+
+const Number = fx.Effect(i32, i32);
+const Exit = fx.Exit(i32, i32);
+const Tag = enum { success, failure, defect, interrupted };
+const Request = struct {
+    kind: enum { chain, resource, tap },
+    seed: i32,
+    mode: Tag,
+    acquire: Tag = .success,
+    recover: bool = false,
+};
+
+fn outcome(mode: Tag, n: i32) Number {
+    return switch (mode) {
+        .success => Number.succeed(n * 2),
+        .failure => Number.fail(n * 3),
+        .defect => Number.die("stop"),
+        .interrupted => Number.interrupt(null),
+    };
+}
+
+const Trace = struct {
+    item: Request,
+    events: [10][]const u8 = undefined,
+    count: usize = 0,
+
+    fn record(self: *Trace, event: []const u8) void {
+        self.events[self.count] = event;
+        self.count += 1;
+    }
+
+    fn start(self: *Trace) Number {
+        self.record("start");
+        return Number.sync(self, read);
+    }
+
+    fn read(self: *Trace) i32 {
+        self.record("read");
+        return self.item.seed;
+    }
+
+    fn add(self: *Trace, n: i32) i32 {
+        self.record("map");
+        return n + 2;
+    }
+
+    fn bind(self: *Trace, n: i32) Number {
+        self.record("bind");
+        return outcome(self.item.mode, n);
+    }
+
+    fn use(self: *Trace, n: i32) Number {
+        self.record("use");
+        return outcome(self.item.mode, n);
+    }
+
+    fn discard(_: void, _: i32) void {}
+
+    fn observe(self: *Trace, n: i32) @TypeOf(Number.succeed(0).map({}, discard)) {
+        return self.use(n).map({}, discard);
+    }
+
+    fn release(self: *Trace, n: i32, result: Exit) void {
+        std.debug.assert(n == self.item.seed * 2);
+        switch (result) {
+            inline else => |_, tag| self.record("release." ++ @tagName(tag)),
+        }
+    }
+
+    fn after(self: *Trace, n: i32) i32 {
+        self.record("after");
+        return n + 1;
+    }
+
+    fn mapError(self: *Trace, n: i32) i32 {
+        self.record("mapError");
+        return n - 7;
+    }
+
+    fn cleanup(self: *Trace, _: Exit) void {
+        self.record("cleanup");
+    }
+
+    fn finish(self: *Trace, result: Exit) void {
+        switch (result) {
+            inline else => |_, tag| self.record("finish." ++ @tagName(tag)),
+        }
+    }
+
+    fn recover(self: *Trace, n: i32) Number {
+        self.record("recover");
+        return Number.succeed(n + 42);
+    }
+
+    fn report(self: *Trace, w: *std.Io.Writer, operation: anytype) !void {
+        if (self.count != 0) return error.EagerExecution;
+        try w.writeByte('[');
+        for (0..2) |iteration| {
+            if (iteration != 0) try w.writeByte(',');
+            self.count = 0;
+            const result = operation.run();
+            const value: ?i32 = switch (result) {
+                .success, .failure => |n| n,
+                .defect, .interrupted => null,
+            };
+            const defect: ?[]const u8 = if (result == .defect) result.defect else null;
+            try std.json.Stringify.value(.{
+                .tag = @tagName(result),
+                .value = value,
+                .defect = defect,
+                .trace = self.events[0..self.count],
+            }, .{}, w);
+        }
+        try w.writeByte(']');
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    var input_buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &input_buffer);
+    const bytes = try input.interface.allocRemaining(arena, .limited(1 << 20));
+    const items = try std.json.parseFromSliceLeaky([]const Request, arena, bytes, .{});
+    var output_buffer: [4096]u8 = undefined;
+    var output = std.Io.File.stdout().writer(init.io, &output_buffer);
+    const w = &output.interface;
+    try w.writeByte('[');
+    for (items, 0..) |item, i| {
+        if (i != 0) try w.writeByte(',');
+        var trace = Trace{ .item = item };
+        const acquire = outcome(item.acquire, item.seed);
+        switch (item.kind) {
+            .tap => {
+                try trace.report(w, acquire.tap(&trace, Trace.observe));
+                continue;
+            },
+            .resource => {
+                try trace.report(w, acquire.acquireUseRelease(&trace, Trace.use, Trace.release));
+                continue;
+            },
+            .chain => {},
+        }
+        const op = Number.@"suspend"(&trace, Trace.start)
+            .map(&trace, Trace.add)
+            .flatMap(&trace, Trace.bind)
+            .map(&trace, Trace.after)
+            .mapError(&trace, Trace.mapError)
+            .onError(&trace, Trace.cleanup)
+            .onExit(&trace, Trace.finish);
+        if (item.recover) {
+            try trace.report(w, op.recover(&trace, Trace.recover));
+        } else {
+            try trace.report(w, op);
+        }
+    }
+    try w.writeAll("]\n");
+    try w.flush();
+}

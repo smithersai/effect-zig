@@ -1,0 +1,165 @@
+# effect-zig
+
+Describe a sequence of synchronous operations, then run it as often as
+needed. Each run produces a value, a typed failure, an explicit defect
+or an interruption. A typed recovery handler sees only the failure case.
+
+This is a Zig library for a subset of [Effect 4.1.1](https://www.npmjs.com/package/effect/v/4.1.1).
+It runs without a JavaScript engine. The core does not allocate.
+Callbacks can do I/O or allocate using a caller-supplied context.
+
+## Make a reservation
+
+Use Zig 0.17.1 and Git. The tested platform is Linux x86-64. You need
+network access for the clone. No credentials or further downloads are
+needed to build the example.
+
+```sh
+git clone https://github.com/smithersai/effect-zig.git
+cd effect-zig
+zig build example
+zig build test --summary all
+```
+
+The [example](examples/demo.zig) tries to reserve one item from two
+batches. The second batch is empty. The operation that subtracts one
+never runs for that batch. Expect these lines on standard error.
+
+```text
+remaining 2
+empty
+```
+
+## Try it in a new application
+
+Keep the library at a reviewed revision. In a new sibling directory,
+run `zig init`. In the application's `build.zig.zon`, add this entry
+to `.dependencies`.
+
+```zig
+.effect = .{ .path = "../effect-zig" },
+```
+
+In the application's `build.zig`, add this after creating `exe`.
+
+```zig
+const dep = b.dependency("effect", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("effect", dep.module("effect"));
+```
+
+Replace `src/main.zig` with this complete example.
+
+```zig
+const std = @import("std");
+const fx = @import("effect");
+const Ticket = fx.Effect(u32, enum { exhausted });
+
+fn next(counter: *u32) fx.Exit(u32, Ticket.Failure) {
+    if (counter.* == 2) return .{ .failure = .exhausted };
+    counter.* += 1;
+    return .{ .success = counter.* };
+}
+
+pub fn main() void {
+    var counter: u32 = 0;
+    const request = Ticket.sync(&counter, next);
+    for (0..3) |_| {
+        switch (request.run()) {
+            .success => |number| std.debug.print("ticket {d}\n", .{number}),
+            .failure => |err| std.debug.print("{s}\n", .{@tagName(err)}),
+            .defect, .interrupted => unreachable,
+        }
+    }
+}
+```
+
+Run `zig build run`. Expect these lines on standard error.
+
+```text
+ticket 1
+ticket 2
+exhausted
+```
+
+If the compiler cannot find `effect`, make sure the import was attached
+to the executable and the dependency path points to the directory
+containing the library's `build.zig.zon`.
+
+## Values, failures and cleanup
+
+Use `fx.Effect(A, E)` for success type `A` and failure type `E`.
+Construct a value with `succeed` or `fail`. To defer an operation, use
+`sync` for a callback returning a value or an explicit `fx.Exit(A, E)`.
+Use `@"suspend"` when the callback constructs another operation.
+Each call to `run()` evaluates the whole description again.
+
+| Operation | When the callback runs |
+|---|---|
+| `map` | Transform a successful value. |
+| `flatMap` | Start another operation from a successful value. Both operations must share the same failure type. |
+| `tap` | Run a side effect after success. Keep the input value if that effect succeeds. |
+| `mapError` | Transform a typed failure, preserving the success type. |
+| `recover` | Replace a typed failure with another operation. It must have the original success type. |
+| `onError` | Observe the exit on typed failure, defect or interruption. |
+| `onExit` | Observe every exit. |
+| `acquireUseRelease` | Run the use callback only after acquisition succeeds. Run release once after use returns any exit. |
+
+Pass `{}` if a callback needs no context. Otherwise pass a pointer to
+a live object. The description stores predecessors by value and borrows
+pointers, including slices inside values and error payloads. The caller
+owns all of that memory. Copying a chain shares its context. Synchronize
+access when using multiple threads. Keep it alive for the entire run and as long
+as any result references it. A callback must never return an operation
+that points at its local variables.
+
+Every chain has a concrete Zig type. Let Zig infer it with `const`.
+Use `mapError` to bring distinct failure types together before
+`flatMap`. See [the public API](src/root.zig) for callback signatures.
+
+## Compatibility limits
+
+This implementation uses the native stack and exposes one exit per
+operation. Use bounded chains. It has no fiber scheduler, asynchronous
+interruption, service registry, stream support or combined causes.
+Interruption is an explicit value. A defect is an explicit diagnostic
+slice. Zig traps and panics are never caught. They can prevent cleanup.
+
+Cleanup callbacks return void. Use them when cleanup cannot fail or
+when the caller deliberately handles cleanup errors. Retain the
+original runtime if both a work error and a cleanup error must reach
+the caller. Test resource lifetime, observation order and the actual
+failure channels before switching any user.
+
+## Compare the runtimes
+
+To verify the five compile-time diagnostics for invalid programs, run
+`bash tests/negative.sh` in the library root. Each invalid example must
+fail with the expected diagnostic.
+
+From the library root, use Node.js 24.22.2 and npm with access to the
+npm registry. These are test-only dependencies.
+
+```sh
+zig build test -Doptimize=ReleaseSafe --summary all
+npm ci --prefix tests --ignore-scripts --no-fund --no-audit
+zig build parity
+```
+
+The [test driver](tests/parity.mjs) runs 360 descriptions twice with
+each implementation. It compares results, failures, explicit defects,
+interruption and callback order, including failed acquisition and release after a failed use.
+It checks that construction is lazy
+and that typed recovery preserves the other exit channels. It compares
+interruption by kind because JavaScript assigns a runtime fiber ID.
+Expect `Matched 720 runs against Effect 4.1.1`.
+
+## Upgrade and rollback
+
+This is the first candidate. There is no earlier supported release or
+persistent state to migrate. Pin a reviewed source revision. Check the
+example, both test modes and the caller's behavior on success and failure
+when updating. Restore the previous source and dependency pins to roll
+back. Any external effects performed by callbacks need their own recovery
+plan. Remove `.zig-cache`, `zig-out` and `tests/node_modules` to clean up.
+
+See [LICENSE](LICENSE) for the MIT terms.

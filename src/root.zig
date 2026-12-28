@@ -1,0 +1,260 @@
+//! Lazy, synchronous, repeatable descriptions of sequential work.
+//!
+//! Construct a leaf with Effect(A, E), chain operations, then call run().
+//! Chains store their predecessors by value and never allocate. Context is
+//! either {} (a void argument) or a borrowed *T or *const T. The caller owns
+//! every referenced object, including any slices in values, errors and exits.
+//! Keep it alive for all runs and any later use of results. In particular, a
+//! callback returning an effect must not lend that effect its stack locals.
+//!
+//! Composition uses the native stack. There are no fibers, cancellation,
+//! panic handlers, or combined causes. Report defects and interruptions
+//! explicitly. A panic or trap does not run subsequent cleanup callbacks.
+
+/// Exactly one terminal outcome. Only failure is subject to typed recovery.
+/// A defect is a borrowed diagnostic. An interruption may carry a caller's ID.
+pub fn Exit(comptime A: type, comptime E: type) type {
+    return union(enum) {
+        success: A,
+        failure: E,
+        defect: []const u8,
+        interrupted: ?u64,
+    };
+}
+
+/// Common type of the leaf constructors, convenient as a callback return type.
+/// Chaining creates a concrete type with the same methods. Value and Failure
+/// are the static types of its two application-defined channels.
+pub fn Effect(comptime A: type, comptime E: type) type {
+    return Plan(A, E, Leaf(A, E));
+}
+
+fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
+    return struct {
+        const Self = @This();
+        pub const Value = A;
+        pub const Failure = E;
+
+        /// Internal storage. Use the constructors and methods to keep each
+        /// borrowed context paired with its correctly typed callback.
+        node: Node,
+
+        /// Evaluate once on the calling thread. No result is cached.
+        pub fn run(self: *const Self) Exit(A, E) {
+            return self.node.eval();
+        }
+
+        /// Capture a value now and return a shallow copy on each run.
+        pub fn succeed(value: A) Effect(A, E) {
+            return .{ .node = .{ .fixed = .{ .success = value } } };
+        }
+
+        /// Produce a recoverable, application-defined failure.
+        pub fn fail(err: E) Effect(A, E) {
+            return .{ .node = .{ .fixed = .{ .failure = err } } };
+        }
+
+        /// Report a defect explicitly, bypassing mapError and recover.
+        pub fn die(message: []const u8) Effect(A, E) {
+            return .{ .node = .{ .fixed = .{ .defect = message } } };
+        }
+
+        /// Report interruption, without scheduling or stopping other work.
+        pub fn interrupt(id: ?u64) Effect(A, E) {
+            return .{ .node = .{ .fixed = .{ .interrupted = id } } };
+        }
+
+        /// Call f(ctx) on each run. Return either A or Exit(A, E) from f.
+        pub fn sync(ctx: anytype, comptime f: anytype) Effect(A, E) {
+            return .{ .node = Leaf(A, E).deferCall(ctx, f, false) };
+        }
+
+        /// Build a fresh effect with f(ctx), then run it, on each evaluation.
+        pub fn @"suspend"(ctx: anytype, comptime f: anytype) Effect(A, E) {
+            return .{ .node = Leaf(A, E).deferCall(ctx, f, true) };
+        }
+
+        /// On success, replace the value with f(ctx, value).
+        pub fn map(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .map, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// On success, run f(ctx, value). Its failure type must still be E.
+        pub fn flatMap(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .flat_map, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// Run f(ctx, value) on success. Keep the original success if that
+        /// effect succeeds, otherwise propagate its failure, defect or interrupt.
+        pub fn tap(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .tap, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// On typed failure, replace the error with f(ctx, err).
+        pub fn mapError(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .map_error, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// On typed failure, run f(ctx, err). Its success type must still be A.
+        pub fn recover(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .recover, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// Invoke f(ctx, exit) once per unsuccessful run. This includes defects
+        /// and interruptions. The callback must handle cleanup errors and return
+        /// void. The exact original exit continues to the next stage.
+        pub fn onError(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .on_error, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// Like onError, also invoked for successful runs.
+        pub fn onExit(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .on_exit, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// Treat this effect as acquisition. Only after success, run the effect
+        /// returned by use(ctx, resource), then call release(ctx, resource, exit)
+        /// exactly once before returning its exit. release must return void.
+        /// Do not return data that will be invalidated by release.
+        pub fn acquireUseRelease(self: Self, ctx: anytype, comptime use: anytype, comptime release: anytype) Step(Self, @TypeOf(ctx), .bracket, use, release) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+    };
+}
+
+fn checkContext(comptime Ctx: type) void {
+    if (Ctx == void) return;
+    if (@typeInfo(Ctx) != .pointer or @typeInfo(Ctx).pointer.size != .one)
+        @compileError("pass a borrowed *T, *const T, or {} for a void context");
+}
+
+// Only leaves need a uniform representation, so a callback can choose one
+// at runtime. The thunk is specialized for exactly the pointer type stored.
+// Keep mutable and immutable borrows distinct even through type erasure.
+const Borrow = union(enum) {
+    none,
+    mutable: *anyopaque,
+    immutable: *const anyopaque,
+
+    fn init(ctx: anytype) Borrow {
+        const Ctx = @TypeOf(ctx);
+        comptime checkContext(Ctx);
+        if (Ctx == void) return .none;
+        if (@typeInfo(Ctx).pointer.attrs.@"const") return .{ .immutable = ctx };
+        return .{ .mutable = ctx };
+    }
+
+    fn get(self: Borrow, comptime Ctx: type) Ctx {
+        if (Ctx == void) return {};
+        if (@typeInfo(Ctx).pointer.attrs.@"const") return @ptrCast(@alignCast(self.immutable));
+        return @ptrCast(@alignCast(self.mutable));
+    }
+};
+
+fn Leaf(comptime A: type, comptime E: type) type {
+    const Out = Exit(A, E);
+    return union(enum) {
+        fixed: Out,
+        deferred: struct {
+            borrow: Borrow,
+            call: *const fn (Borrow) Out,
+        },
+
+        fn deferCall(ctx: anytype, comptime f: anytype, comptime suspended: bool) @This() {
+            const Ctx = @TypeOf(ctx);
+            const Thunk = struct {
+                fn call(borrow: Borrow) Out {
+                    const result = f(borrow.get(Ctx));
+                    if (suspended) return result.run();
+                    if (@TypeOf(result) == Out) return result;
+                    return .{ .success = result };
+                }
+            };
+            return .{ .deferred = .{ .borrow = Borrow.init(ctx), .call = Thunk.call } };
+        }
+
+        fn eval(self: *const @This()) Out {
+            return switch (self.*) {
+                .fixed => |exit| exit,
+                .deferred => |action| action.call(action.borrow),
+            };
+        }
+    };
+}
+
+fn returnType(comptime f: anytype) type {
+    const info = @typeInfo(@TypeOf(f));
+    if (info != .@"fn") @compileError("pass a function with a concrete return type");
+    return info.@"fn".return_type orelse @compileError("callback must have a concrete return type");
+}
+
+const Op = enum { map, flat_map, tap, map_error, recover, on_error, on_exit, bracket };
+
+fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: anytype, comptime release: anytype) type {
+    checkContext(Ctx);
+    const R = returnType(f);
+    if (op == .bracket and returnType(release) != void)
+        @compileError("release must handle cleanup errors and return void");
+    const A = switch (op) {
+        .map => R,
+        .flat_map, .bracket => R.Value,
+        else => Prev.Value,
+    };
+    const E = switch (op) {
+        .map_error => R,
+        .recover => R.Failure,
+        else => Prev.Failure,
+    };
+    switch (op) {
+        .flat_map, .tap, .bracket => if (R.Failure != E)
+            @compileError("use mapError to give both effects the same failure type"),
+        .recover => if (R.Value != A)
+            @compileError("recover must produce the original success type"),
+        .on_error, .on_exit => if (R != void)
+            @compileError("cleanup callbacks must return void"),
+        else => {},
+    }
+
+    return Plan(A, E, struct {
+        prev: Prev,
+        ctx: Ctx,
+
+        fn eval(self: *const @This()) Exit(A, E) {
+            const input = self.prev.run();
+            const ctx = self.ctx;
+            if (op == .on_exit or op == .on_error) {
+                if (op == .on_exit or input != .success) f(ctx, input);
+                return input;
+            }
+            return switch (input) {
+                .defect => |msg| .{ .defect = msg },
+                .interrupted => |id| .{ .interrupted = id },
+                .failure => |err| switch (op) {
+                    .map_error => .{ .failure = f(ctx, err) },
+                    .recover => f(ctx, err).run(),
+                    else => .{ .failure = err },
+                },
+                .success => |value| switch (op) {
+                    .map => .{ .success = f(ctx, value) },
+                    .flat_map => f(ctx, value).run(),
+                    .tap => switch (f(ctx, value).run()) {
+                        .success => input,
+                        .failure => |err| .{ .failure = err },
+                        .defect => |msg| .{ .defect = msg },
+                        .interrupted => |id| .{ .interrupted = id },
+                    },
+                    .bracket => blk: {
+                        const exit = f(ctx, value).run();
+                        release(ctx, value, exit);
+                        break :blk exit;
+                    },
+                    else => .{ .success = value },
+                },
+            };
+        }
+    });
+}
+
+test {
+    _ = @import("tests.zig");
+}

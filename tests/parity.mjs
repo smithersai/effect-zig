@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { Effect as E } from 'effect'
+
+const executable = process.argv[2]
+assert(executable, 'Expected a path to the native comparison executable')
+
+function status(exit) {
+  if (exit._tag === 'Success') return 'success'
+  assert.equal(exit.cause.reasons.length, 1)
+  const reason = exit.cause.reasons[0]
+  const tag = { Fail: 'failure', Die: 'defect', Interrupt: 'interrupted' }[reason._tag]
+  assert(tag, 'Unexpected cause ' + reason._tag)
+  return tag
+}
+
+function outcome(mode, n) {
+  switch (mode) {
+    case 'success': return E.succeed(n * 2)
+    case 'failure': return E.fail(n * 3)
+    case 'defect': return E.die('stop')
+    case 'interrupted': return E.interrupt
+    default: throw Error('Unknown mode')
+  }
+}
+
+function pipeline(item, record) {
+  if (item.kind === 'resource' || item.kind === 'tap') {
+    const acquire = outcome(item.acquire, item.seed)
+    const use = n => {
+      record('use')
+      return outcome(item.mode, n)
+    }
+    if (item.kind === 'tap') return E.tap(acquire, n => E.asVoid(use(n)))
+    return E.acquireUseRelease(acquire, use, (n, exit) => E.sync(() => {
+      assert.equal(n, item.seed * 2)
+      record('release.' + status(exit))
+    }))
+  }
+
+  const sequence = E.suspend(() => {
+    record('start')
+    return E.sync(() => {
+      record('read')
+      return item.seed
+    })
+  }).pipe(
+    E.map(n => { record('map'); return n + 2 }),
+    E.flatMap(n => {
+      record('bind')
+      return outcome(item.mode, n)
+    }),
+    E.map(n => { record('after'); return n + 1 }),
+    E.mapError(e => { record('mapError'); return e - 7 }),
+    E.onError(() => E.sync(() => record('cleanup'))),
+    E.onExit(x => E.sync(() => record('finish.' + status(x))))
+  )
+  if (!item.recover) return sequence
+  return E.catch(sequence, e => {
+    record('recover')
+    return E.succeed(e + 42)
+  })
+}
+
+function reference(item) {
+  const trace = []
+  const op = pipeline(item, event => { trace.push(event) })
+  assert.deepEqual(trace, [], 'Construction had side effects')
+  return Array.from({length: 2}, () => {
+    trace.length = 0
+    const exit = E.runSyncExit(op)
+    const tag = status(exit)
+    const reason = exit.cause?.reasons[0]
+    const value = tag === 'success' ? exit.value : tag === 'failure' ? reason.error : null
+    const defect = tag === 'defect' ? reason.defect : null
+    return {tag, value, defect, trace: [...trace]}
+  })
+}
+
+const inputs = []
+const modes = ['success', 'failure', 'defect', 'interrupted']
+for (const seed of [-70001, -100, -3, -2, -1, 0, 1, 42, 12345]) {
+  for (const mode of modes) {
+    for (const recover of [false, true]) inputs.push({ kind: 'chain', seed, mode, recover })
+    for (const kind of ['resource', 'tap']) {
+      for (const acquire of modes) inputs.push({ kind, seed, mode, acquire })
+    }
+  }
+}
+const actual = JSON.parse(execFileSync(executable, {
+  input: JSON.stringify(inputs), encoding: 'utf8', timeout: 30_000
+}))
+assert(Array.isArray(actual))
+assert.equal(actual.length, inputs.length)
+for (const [index, item] of inputs.entries()) {
+  const expected = reference(item)
+  assert.deepEqual(actual[index], expected, JSON.stringify({ item, expected, got: actual[index] }))
+}
+console.log('Matched', inputs.length * 2, 'runs against Effect 4.1.1')
