@@ -772,3 +772,61 @@ test "groups inherit the current environment and keep overrides local to a field
     try t.expectEqual(&inner, scoped.inner);
     try t.expectEqual(&outer, scoped.outer);
 }
+
+test "a host classifier sees only typed failures and never interprets success or interruption IDs as codes" {
+    const Host = struct {
+        fn unexpected(_: Fault) fx.ErrorStatus {
+            @panic("classifier called outside the failure channel");
+        }
+    };
+    const options: fx.HostOptions(Fault) = .{ .classify = Host.unexpected };
+    const ok = Num.succeed(7).run();
+    try t.expectEqual(fx.HostStatus{ .code = 0, .report_error = false }, ok.hostStatus(options));
+    for ([_]?u64{ null, 0, 17, 143 }) |id| {
+        const stopped = Num.interrupt(id).run();
+        try t.expectEqual(fx.HostStatus{ .code = 130, .report_error = false }, stopped.hostStatus(options));
+    }
+    const defect = Num.die("").run();
+    try t.expectEqual(fx.HostStatus{ .code = 1, .report_error = true }, defect.hostStatus(options));
+    try t.expectEqual(fx.HostStatus{ .code = 1, .report_error = false }, defect.hostStatus(.{ .disable_error_reporting = true }));
+}
+
+test "failure code and reporting are independent across all byte values" {
+    const Issue = union(enum) { plain, custom: fx.ErrorStatus };
+    const Classifier = struct {
+        fn apply(issue: Issue) fx.ErrorStatus {
+            return switch (issue) {
+                .plain => .{},
+                .custom => |status| status,
+            };
+        }
+    };
+    const Plan = fx.Effect(void, Issue);
+    const plain = Plan.fail(.plain).run();
+    try t.expectEqual(fx.HostStatus{ .code = 1, .report_error = true }, plain.hostStatus(.{}));
+    try t.expectEqual(plain.hostStatus(.{}), plain.hostStatus(.{ .classify = Classifier.apply }));
+    for (0..256) |i| {
+        const code: u8 = @intCast(i);
+        for ([_]bool{ true, false }) |report| {
+            const failed = Plan.fail(.{ .custom = .{ .code = code, .report_error = report } }).run();
+            for ([_]bool{ true, false }) |disabled| {
+                const result = failed.hostStatus(.{ .classify = Classifier.apply, .disable_error_reporting = disabled });
+                try t.expectEqual(code, result.code);
+                try t.expectEqual(report and !disabled, result.report_error);
+            }
+            try t.expectEqual(plain.hostStatus(.{}), failed.hostStatus(.{}));
+        }
+    }
+}
+
+test "host statuses accept Zig error sets and infallible plans" {
+    const Host = struct {
+        fn usage(_: error{Usage}) fx.ErrorStatus {
+            return .{ .code = 2 };
+        }
+    };
+    const usage = fx.Effect(void, error{Usage}).fail(error.Usage).run();
+    try t.expectEqual(fx.HostStatus{ .code = 2, .report_error = true }, usage.hostStatus(.{ .classify = Host.usage }));
+    const infallible: fx.Exit(void, noreturn) = .{ .success = {} };
+    try t.expectEqual(fx.HostStatus{ .code = 0, .report_error = false }, infallible.hostStatus(.{}));
+}

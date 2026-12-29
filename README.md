@@ -346,6 +346,54 @@ separately and keep borrowed data alive until all users are done.
 This operation covers sequential `Effect.all` with one exit. Concurrent
 work and collecting multiple failures need a different implementation.
 
+## Choose a command exit code
+
+Call `hostStatus` on the final exit after cleanup. The result tells the
+caller which status to return and whether to report an error. The caller
+owns the diagnostic, any remaining cleanup and process termination.
+
+```zig
+const std = @import("std");
+const fx = @import("effect");
+
+fn classify(_: error{Usage}) fx.ErrorStatus {
+    return .{ .code = 2 };
+}
+
+pub fn main() void {
+    const result = fx.Effect(void, error{Usage}).fail(error.Usage).run();
+    const status = result.hostStatus(.{ .classify = classify });
+    std.debug.print("code {d}, report {}\n", .{ status.code, status.report_error });
+}
+```
+
+The example prints the decision to standard error and exits normally.
+
+```text
+code 2, report true
+```
+
+Use `result.hostStatus(.{})` for the defaults.
+
+| Outcome | Code | Report an error |
+| --- | ---: | --- |
+| Success, regardless of its value | 0 | No |
+| Explicit interruption, with or without an ID | 130 | No |
+| Typed failure | 1 | Yes |
+| Defect | 1 | Yes |
+
+The optional classifier takes only typed failures. It can override either
+field independently. For example, `.{ .code = 0 }` still reports a failure.
+Use `.{ .disable_error_reporting = true }` to suppress even an explicit
+request to report. This leaves the code unchanged. Only codes from 0
+through 255 fit in `u8`. Validate wider inputs before conversion.
+
+This models Effect 4.1.1's default teardown for a single cause.
+JavaScript can attach status metadata to objects, including defects.
+Here a defect is a string with no metadata. There are no signal handlers,
+automatic logging or process exits.
+
+
 ## Compatibility limits
 
 This implementation uses the native stack and exposes one exit per
@@ -364,7 +412,7 @@ failure channels before switching any user.
 
 ## Compare the runtimes
 
-To verify the eighteen compile-time diagnostics for invalid programs, run
+To verify the nineteen compile-time diagnostics for invalid programs, run
 `bash tests/negative.sh` in the library root. Each invalid example must
 fail with the expected diagnostic.
 
@@ -391,6 +439,9 @@ Service cases compare nested overrides, optional lookup, recovery after
 a failed inner operation and isolation between repeated runs.
 Tuple and named-field cases check declaration order and the first
 unsuccessful field at each position.
+Each run checks the default status and a custom policy against
+`Runtime.defaultTeardown` and `Runtime.getErrorReported`. The second
+run suppresses reporting under the custom policy.
 Expect `Matched 4104 runs against Effect 4.1.1`.
 
 ## Upgrade and rollback

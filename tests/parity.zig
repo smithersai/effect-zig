@@ -168,6 +168,10 @@ const Trace = struct {
         return Number.succeed(n + 42);
     }
 
+    fn hostPolicy(n: i32) fx.ErrorStatus {
+        return .{ .code = @intCast(@mod(n, 256)), .report_error = @mod(n, 2) == 0 };
+    }
+
     fn report(self: *Trace, w: *std.Io.Writer, operation: anytype) !void {
         if (self.count != 0) return error.EagerExecution;
         try w.writeByte('[');
@@ -184,6 +188,11 @@ const Trace = struct {
                 .tag = @tagName(result),
                 .value = value,
                 .defect = defect,
+                .host = result.hostStatus(.{}),
+                .custom = result.hostStatus(.{
+                    .classify = hostPolicy,
+                    .disable_error_reporting = iteration != 0,
+                }),
                 .trace = self.events[0..self.count],
             }, .{}, w);
         }

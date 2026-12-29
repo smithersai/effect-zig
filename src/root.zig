@@ -11,6 +11,26 @@
 //! panic handlers, or combined causes. Report defects and interruptions
 //! explicitly. A panic or trap does not run subsequent cleanup callbacks.
 
+/// A suggested process status. The caller owns logging and termination.
+pub const HostStatus = struct {
+    code: u8,
+    report_error: bool,
+};
+
+/// The classifier is called only for a typed failure. Omitted fields
+/// preserve Effect's defaults. Only portable byte-sized codes are accepted.
+pub const ErrorStatus = struct {
+    code: u8 = 1,
+    report_error: bool = true,
+};
+
+pub fn HostOptions(comptime E: type) type {
+    return struct {
+        classify: if (E == noreturn) @TypeOf(null) else ?*const fn (E) ErrorStatus = null,
+        disable_error_reporting: bool = false,
+    };
+}
+
 /// Exactly one terminal outcome. Only failure is subject to typed recovery.
 /// A defect is a borrowed diagnostic. An interruption may carry a caller's ID.
 pub fn Exit(comptime A: type, comptime E: type) type {
@@ -19,6 +39,21 @@ pub fn Exit(comptime A: type, comptime E: type) type {
         failure: E,
         defect: []const u8,
         interrupted: ?u64,
+
+        /// Interpret a single exit after cleanup. No process state is read
+        /// or changed. Interruption IDs are independent of signal numbers.
+        pub fn hostStatus(self: *const @This(), options: HostOptions(E)) HostStatus {
+            const failure: ErrorStatus = switch (self.*) {
+                .success => return .{ .code = 0, .report_error = false },
+                .interrupted => return .{ .code = 130, .report_error = false },
+                .defect => .{},
+                .failure => |err| if (E == noreturn) unreachable else if (options.classify) |classify| classify(err) else .{},
+            };
+            return .{
+                .code = failure.code,
+                .report_error = !options.disable_error_reporting and failure.report_error,
+            };
+        }
     };
 }
 

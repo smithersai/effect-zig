@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { Context, Effect as E, Option } from 'effect'
+import { Context, Effect as E, Exit, Option, Runtime, Cause } from 'effect'
 
 const executable = process.argv[2]
 assert(executable, 'Expected a path to the native comparison executable')
@@ -140,18 +140,33 @@ function pipeline(item, record) {
   })
 }
 
+function hostStatus(exit, disabled) {
+  const codes = []
+  Runtime.defaultTeardown(exit, code => codes.push(code))
+  assert.equal(codes.length, 1)
+  const report_error = Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) &&
+    !disabled && Runtime.getErrorReported(Cause.squash(exit.cause))
+  return { code: codes[0], report_error }
+}
+
 function reference(item) {
   const trace = []
   const op = pipeline(item, event => { trace.push(event) })
   assert.deepEqual(trace, [], 'Construction had side effects')
-  return Array.from({length: 2}, () => {
+  return Array.from({length: 2}, (_, iteration) => {
     trace.length = 0
     const exit = E.runSyncExit(op)
     const tag = status(exit)
     const reason = exit.cause?.reasons[0]
     const value = tag === 'success' ? exit.value : tag === 'failure' ? reason.error : null
     const defect = tag === 'defect' ? reason.defect : null
-    return {tag, value, defect, trace: [...trace]}
+    const host = hostStatus(exit, false)
+    const classified = tag === 'failure' ? Exit.fail({
+      [Runtime.errorExitCode]: value & 255,
+      [Runtime.errorReported]: (value & 1) === 0
+    }) : exit
+    const custom = hostStatus(classified, iteration !== 0)
+    return {tag, value, defect, host, custom, trace: [...trace]}
   })
 }
 
@@ -181,7 +196,7 @@ for (const seed of [-70001, -100, -3, -2, -1, 0, 1, 42, 12345]) {
   }
 }
 const actual = JSON.parse(execFileSync(executable, {
-  input: JSON.stringify(inputs), encoding: 'utf8', timeout: 30_000
+  input: JSON.stringify(inputs), encoding: 'utf8', timeout: 30_000, maxBuffer: 4 << 20
 }))
 assert(Array.isArray(actual))
 assert.equal(actual.length, inputs.length)

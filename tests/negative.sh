@@ -98,3 +98,6 @@ ZIG
 reject groupFailure 'use mapError to give all plans the same failure type' <<'ZIG'
 test { _ = fx.all(u16, .{ N.succeed(0), fx.Effect(u8, u32).succeed(1) }).run(); }
 ZIG
+reject hostCode "type 'u8' cannot represent integer value '256'" <<'ZIG'
+test { _ = fx.ErrorStatus{ .code = 256 }; }
+ZIG
