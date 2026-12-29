@@ -456,3 +456,119 @@ test "discard traversal supports void success and stack usage independent of ite
     const plan = fx.forEachDiscard(u8, &input, {}, Observe.consume);
     try t.expect(plan.run() == .success);
 }
+
+test "attempt reruns a fallible callback and maps only returned errors" {
+    const Request = struct {
+        const Problem = error{ NotFound, Invalid };
+        reads: u8 = 0,
+        errors: u8 = 0,
+
+        fn read(self: *@This()) Problem!u8 {
+            self.reads += 1;
+            return switch (self.reads) {
+                1 => error.NotFound,
+                2 => 42,
+                else => error.Invalid,
+            };
+        }
+
+        fn classify(self: *@This(), problem: Problem) Fault {
+            self.errors += 1;
+            return switch (problem) {
+                error.NotFound => .missing,
+                error.Invalid => .invalid,
+            };
+        }
+    };
+    var request: Request = .{};
+    const op = Num.attempt(&request, Request.read, Request.classify);
+    try t.expectEqual(0, request.reads);
+    try t.expectEqual(Fault.missing, op.run().failure);
+    try t.expectEqual(42, op.run().success);
+    try t.expectEqual(1, request.errors);
+    try t.expectEqual(Fault.invalid, op.run().failure);
+    try t.expectEqual(2, request.errors);
+}
+
+test "attempt accepts void success and immutable input" {
+    const Check = struct {
+        fn require(allowed: *const bool) error{Denied}!void {
+            if (!allowed.*) return error.Denied;
+        }
+        fn classify(_: *const bool, _: error{Denied}) Fault {
+            return .denied;
+        }
+    };
+    const yes = true;
+    const no = false;
+    try t.expect(Nothing.attempt(&yes, Check.require, Check.classify).run() == .success);
+    try t.expectEqual(Fault.denied, Nothing.attempt(&no, Check.require, Check.classify).run().failure);
+}
+
+test "typed observers can replace failures before selective recovery" {
+    const Stats = struct {
+        observed: usize = 0,
+        matched: usize = 0,
+        handled: usize = 0,
+
+        fn observe(self: *@This(), failure: Fault) Nothing {
+            self.observed += 1;
+            return switch (failure) {
+                .denied => Nothing.interrupt(77),
+                .missing => Nothing.succeed({}),
+                .invalid => Nothing.fail(.missing),
+            };
+        }
+
+        fn isMissing(self: *@This(), failure: Fault) bool {
+            self.matched += 1;
+            return failure == .missing;
+        }
+
+        fn fallback(self: *@This(), _: Fault) Num {
+            self.handled += 1;
+            return Num.succeed(9);
+        }
+
+        fn apply(self: *@This(), op: Num) Outcome {
+            return op.tapError(self, observe).catchIf(self, isMissing, fallback).run();
+        }
+    };
+    var stats: Stats = .{};
+    try t.expectEqual(7, stats.apply(Num.succeed(7)).success);
+    try t.expectEqualStrings("stop", stats.apply(Num.die("stop")).defect);
+    try t.expectEqual(58, stats.apply(Num.interrupt(58)).interrupted.?);
+    try t.expectEqualDeep(Stats{}, stats);
+    try t.expectEqual(77, stats.apply(Num.fail(.denied)).interrupted.?);
+    try t.expectEqual(9, stats.apply(Num.fail(.invalid)).success);
+    try t.expectEqual(9, stats.apply(Num.fail(.missing)).success);
+    const rejected = Num.fail(.invalid).catchIf(&stats, Stats.isMissing, Stats.fallback);
+    try t.expectEqual(Fault.invalid, rejected.run().failure);
+    try t.expectEqualDeep(Stats{ .observed = 3, .matched = 3, .handled = 2 }, stats);
+}
+
+test "leaf callbacks borrow the address of a slice or pointer, including reassignment" {
+    const Access = struct {
+        fn length(slice: *const []const u8) usize {
+            return slice.*.len;
+        }
+        fn incrementSelected(current: **u8) u8 {
+            current.*.* += 1;
+            return current.*.*;
+        }
+    };
+    var raw: []const u8 = "abc";
+    const view: *const []const u8 = &raw;
+    const length = fx.Effect(usize, Fault).sync(view, Access.length);
+    try t.expectEqual(3, length.run().success);
+    raw = "";
+    try t.expectEqual(0, length.run().success);
+    var left: u8 = 11;
+    var right: u8 = 21;
+    var current = &left;
+    const increment = Num.sync(&current, Access.incrementSelected);
+    try t.expectEqual(12, increment.run().success);
+    current = &right;
+    try t.expectEqual(22, increment.run().success);
+    try t.expectEqual(12, left);
+}

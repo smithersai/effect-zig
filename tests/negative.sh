@@ -48,3 +48,32 @@ ZIG
 reject andThen 'use mapError to give both effects the same failure type' <<'ZIG'
 test { _ = N.succeed(0).andThen(fx.Effect(void, u64).succeed({})).run(); }
 ZIG
+reject attempt 'attempt must return an error union with the original success type' <<'ZIG'
+fn read(_: void) u8 { return 1; }
+fn classify(_: void, _: anyerror) u16 { return 2; }
+test { _ = N.attempt({}, read, classify).run(); }
+ZIG
+reject attemptPayload 'attempt must return an error union with the original success type' <<'ZIG'
+fn read(_: void) error{Missing}!u16 { return 1; }
+fn classify(_: void, _: error{Missing}) u16 { return 2; }
+test { _ = N.attempt({}, read, classify).run(); }
+ZIG
+reject attemptMapper 'attempt mapper must return the declared failure type' <<'ZIG'
+fn read(_: void) error{Missing}!u8 { return error.Missing; }
+fn classify(_: void, _: error{Missing}) u8 { return 2; }
+test { _ = N.attempt({}, read, classify).run(); }
+ZIG
+reject tapError 'use mapError to give both effects the same failure type' <<'ZIG'
+fn other(_: void, _: u16) fx.Effect(void, u8) { return fx.Effect(void, u8).fail(1); }
+test { _ = N.fail(2).tapError({}, other).run(); }
+ZIG
+reject catchIfPredicate 'catchIf predicate must return bool' <<'ZIG'
+fn bad(_: void, e: u16) u16 { return e; }
+fn handle(_: void, _: u16) N { return N.succeed(0); }
+test { _ = N.fail(1).catchIf({}, bad, handle).run(); }
+ZIG
+reject catchIfHandler 'catchIf handler must preserve both channel types' <<'ZIG'
+fn accept(_: void, _: u16) bool { return true; }
+fn other(_: void, _: u16) fx.Effect(u8, u8) { return fx.Effect(u8, u8).fail(1); }
+test { _ = N.fail(1).catchIf({}, accept, other).run(); }
+ZIG

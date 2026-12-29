@@ -5,7 +5,7 @@ const Number = fx.Effect(i32, i32);
 const Exit = fx.Exit(i32, i32);
 const Tag = enum { success, failure, defect, interrupted };
 const Request = struct {
-    kind: enum { chain, resource, tap, sequence, collect, discard },
+    kind: enum { chain, resource, tap, tap_error, catch_if, attempt, sequence, collect, discard },
     seed: i32,
     length: usize = 0,
     at: usize = 0,
@@ -60,6 +60,23 @@ const Trace = struct {
 
     fn observe(self: *Trace, n: i32) @TypeOf(Number.succeed(0).asVoid()) {
         return self.use(n).asVoid();
+    }
+
+    fn attempt(self: *Trace) error{Unavailable}!i32 {
+        self.record("attempt");
+        if (self.item.mode == .failure) return error.Unavailable;
+        return self.item.seed * 2;
+    }
+
+    fn classify(self: *Trace, _: error{Unavailable}) i32 {
+        self.record("classify");
+        return self.item.seed * 3;
+    }
+
+    fn accepts(self: *Trace, err: i32) bool {
+        std.debug.assert(err == self.item.seed * 3);
+        self.record("predicate");
+        return self.item.recover;
     }
 
     fn then(self: *Trace) Number {
@@ -164,6 +181,23 @@ pub fn main(init: std.process.Init) !void {
                     const sequence = try fx.forEach(i32, slice, &trace, Trace.element, results[0..item.length]);
                     try trace.report(w, sequence.map(&trace, Trace.checksum));
                 }
+                continue;
+            },
+            .attempt => {
+                const attempt = Number.attempt(&trace, Trace.attempt, Trace.classify);
+                if (item.recover) {
+                    try trace.report(w, attempt.recover(&trace, Trace.recover));
+                } else {
+                    try trace.report(w, attempt);
+                }
+                continue;
+            },
+            .catch_if => {
+                try trace.report(w, acquire.catchIf(&trace, Trace.accepts, Trace.use));
+                continue;
+            },
+            .tap_error => {
+                try trace.report(w, acquire.tapError(&trace, Trace.observe));
                 continue;
             },
             .tap => {

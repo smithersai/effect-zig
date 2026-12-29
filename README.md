@@ -101,6 +101,8 @@ Each call to `run()` evaluates the whole description again.
 | `as` | Keep the original work and replace a success with a captured value, for example `request.as(true)`. |
 | `asVoid` | Discard a successful value and keep any failure, defect or interruption. |
 | `tap` | Run a side effect after success. Keep the input value if that effect succeeds. |
+| `tapError` | Run an effect on typed failure. A successful observer preserves that failure. |
+| `catchIf` | Recover from failures accepted by a predicate. The handler must keep both channel types. |
 | `mapError` | Transform a typed failure, preserving the success type. |
 | `recover` | Replace a typed failure with another operation. It must have the original success type. |
 | `onError` | Observe the exit on typed failure, defect or interruption. |
@@ -168,6 +170,68 @@ For side effects, `fx.forEachDiscard(u8, &sizes, {}, measure)` runs the
 same callbacks without storing results. Its success value is void.
 Neither mode starts parallel work or allocates a result array.
 
+## Convert a Zig error union
+
+An absent setting can use a default. A malformed one should still fail.
+Replace the example application's `src/main.zig` with this code and run
+`zig build run`. The same plan reads the current input on every run.
+
+```zig
+const std = @import("std");
+const fx = @import("effect");
+
+const Problem = enum { missing, invalid };
+const Read = fx.Effect(u8, Problem);
+const ReadError = error{ Missing, Invalid };
+
+fn read(raw: *const []const u8) ReadError!u8 {
+    if (raw.*.len == 0) return error.Missing;
+    return std.fmt.parseInt(u8, raw.*, 10) catch error.Invalid;
+}
+
+fn classify(_: *const []const u8, err: ReadError) Problem {
+    return switch (err) {
+        error.Missing => .missing,
+        error.Invalid => .invalid,
+    };
+}
+
+fn missing(_: void, problem: Problem) bool {
+    return problem == .missing;
+}
+
+fn defaultValue(_: void, _: Problem) Read {
+    return Read.succeed(3);
+}
+
+pub fn main() void {
+    var raw: []const u8 = "";
+    const plan = Read.attempt(&raw, read, classify).catchIf({}, missing, defaultValue);
+    std.debug.print("default {d}\n", .{plan.run().success});
+    raw = "12";
+    std.debug.print("configured {d}\n", .{plan.run().success});
+    raw = "999";
+    std.debug.print("rejected {s}\n", .{@tagName(plan.run().failure)});
+}
+```
+
+Expected standard error
+
+```text
+default 3
+configured 12
+rejected invalid
+```
+
+`attempt` adapts the synchronous object form of `Effect.try`. The first
+callback returns a Zig error union. Only an error return calls the mapper,
+which receives the same context and the error. Use `sync` for an infallible
+callback. Neither constructor catches a panic or trap.
+
+`tapError` observes a typed failure by running another plan. If that plan
+succeeds, the original failure continues. If it fails, reports a defect
+or reports an interruption, the new exit takes its place. Position
+`catchIf` after the observer to match the resulting failure.
 
 ## Compatibility limits
 
@@ -185,7 +249,7 @@ failure channels before switching any user.
 
 ## Compare the runtimes
 
-To verify the six compile-time diagnostics for invalid programs, run
+To verify the twelve compile-time diagnostics for invalid programs, run
 `bash tests/negative.sh` in the library root. Each invalid example must
 fail with the expected diagnostic.
 
@@ -198,7 +262,7 @@ npm ci --prefix tests --ignore-scripts --no-fund --no-audit
 zig build parity
 ```
 
-The [test driver](tests/parity.mjs) runs 1,296 descriptions twice with
+The [test driver](tests/parity.mjs) runs 1,764 descriptions twice with
 each implementation. It compares results, failures, explicit defects,
 interruption and callback order, including failed acquisition and release after a failed use.
 It checks that construction is lazy
@@ -206,7 +270,9 @@ and that typed recovery preserves the other exit channels. It compares
 interruption by kind because JavaScript assigns a runtime fiber ID.
 The batch cases cover lengths zero through four, every failing position,
 collection and discard, with a trace of exactly which items ran.
-Expect `Matched 2592 runs against Effect 4.1.1`.
+The error cases cover successful and failed reads, selective recovery,
+and observers that can themselves fail, die or report interruption.
+Expect `Matched 3528 runs against Effect 4.1.1`.
 
 ## Upgrade and rollback
 

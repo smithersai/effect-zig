@@ -25,6 +25,25 @@ function outcome(mode, n) {
 }
 
 function pipeline(item, record) {
+  if (item.kind === 'attempt') {
+    const operation = E.try({
+      try: () => {
+        record('attempt')
+        if (item.mode === 'failure') throw new Error('Unavailable')
+        return item.seed * 2
+      },
+      catch: err => {
+        assert.equal(err.message, 'Unavailable')
+        record('classify')
+        return item.seed * 3
+      }
+    })
+    if (!item.recover) return operation
+    return E.catch(operation, n => {
+      record('recover')
+      return E.succeed(n + 42)
+    })
+  }
   if (item.kind === 'sequence') {
     const first = E.asVoid(outcome(item.acquire, item.seed))
     return E.andThen(first, E.suspend(() => {
@@ -45,12 +64,18 @@ function pipeline(item, record) {
       return values.reduce((sum, value, i) => sum + (i + 1) * value, 0)
     })
   }
-  if (item.kind === 'resource' || item.kind === 'tap') {
+  if (['resource', 'tap', 'tap_error', 'catch_if'].includes(item.kind)) {
     const acquire = outcome(item.acquire, item.seed)
     const use = n => {
       record('use')
       return outcome(item.mode, n)
     }
+    if (item.kind === 'tap_error') return E.tapError(acquire, n => E.asVoid(use(n)))
+    if (item.kind === 'catch_if') return E.catchIf(acquire, n => {
+      assert.equal(n, item.seed * 3)
+      record('predicate')
+      return item.recover
+    }, use)
     if (item.kind === 'tap') return E.tap(acquire, n => E.asVoid(use(n)))
     return E.acquireUseRelease(acquire, use, (n, exit) => E.sync(() => {
       assert.equal(n, item.seed * 2)
@@ -109,7 +134,11 @@ for (const seed of [-70001, -100, -3, -2, -1, 0, 1, 42, 12345]) {
         }
       }
     }
-    for (const kind of ['resource', 'tap', 'sequence']) {
+    for (const recover of [true, false]) {
+      if (mode === 'success' || mode === 'failure') inputs.push({kind: 'attempt', seed, mode, recover})
+      for (const acquire of modes) inputs.push({kind: 'catch_if', seed, mode, acquire, recover})
+    }
+    for (const kind of ['resource', 'tap', 'tap_error', 'sequence']) {
       for (const acquire of modes) inputs.push({ kind, seed, mode, acquire })
     }
   }

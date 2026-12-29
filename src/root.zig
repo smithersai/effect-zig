@@ -69,6 +69,24 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
             return .{ .node = Leaf(A, E).deferCall(ctx, f, false) };
         }
 
+        /// Adapt a Zig error union to the typed failure channel. The mapper
+        /// runs only when f(ctx) returns an error. Panics are not caught.
+        pub fn attempt(ctx: anytype, comptime f: anytype, comptime map_failure: anytype) Effect(A, E) {
+            const Ctx = @TypeOf(ctx);
+            const R = returnType(f);
+            if (@typeInfo(R) != .error_union or @typeInfo(R).error_union.payload != A)
+                @compileError("attempt must return an error union with the original success type");
+            if (returnType(map_failure) != E)
+                @compileError("attempt mapper must return the declared failure type");
+            const Adapter = struct {
+                fn call(context: Ctx) Exit(A, E) {
+                    const value = f(context) catch |err| return .{ .failure = map_failure(context, err) };
+                    return .{ .success = value };
+                }
+            };
+            return sync(ctx, Adapter.call);
+        }
+
         /// Build a fresh effect with f(ctx), then run it, on each evaluation.
         pub fn @"suspend"(ctx: anytype, comptime f: anytype) Effect(A, E) {
             return .{ .node = Leaf(A, E).deferCall(ctx, f, true) };
@@ -106,6 +124,12 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
             return .{ .node = .{ .prev = self, .ctx = ctx } };
         }
 
+        /// Run f(ctx, err) only on typed failure. A successful observer keeps
+        /// the original failure. Any other exit replaces it.
+        pub fn tapError(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .tap_error, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
         /// On typed failure, replace the error with f(ctx, err).
         pub fn mapError(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .map_error, f, {}) {
             return .{ .node = .{ .prev = self, .ctx = ctx } };
@@ -113,6 +137,12 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
 
         /// On typed failure, run f(ctx, err). Its success type must still be A.
         pub fn recover(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .recover, f, {}) {
+            return .{ .node = .{ .prev = self, .ctx = ctx } };
+        }
+
+        /// Recover only if predicate(ctx, err) accepts the typed failure.
+        /// The handler must preserve both channel types.
+        pub fn catchIf(self: Self, ctx: anytype, comptime predicate: anytype, comptime handler: anytype) Step(Self, @TypeOf(ctx), .catch_if, handler, predicate) {
             return .{ .node = .{ .prev = self, .ctx = ctx } };
         }
 
@@ -225,8 +255,8 @@ const Borrow = union(enum) {
         const Ctx = @TypeOf(ctx);
         comptime checkContext(Ctx);
         if (Ctx == void) return .none;
-        if (@typeInfo(Ctx).pointer.attrs.@"const") return .{ .immutable = ctx };
-        return .{ .mutable = ctx };
+        if (@typeInfo(Ctx).pointer.attrs.@"const") return .{ .immutable = @ptrCast(ctx) };
+        return .{ .mutable = @ptrCast(ctx) };
     }
 
     fn get(self: Borrow, comptime Ctx: type) Ctx {
@@ -273,12 +303,12 @@ fn returnType(comptime f: anytype) type {
     return info.@"fn".return_type orelse @compileError("callback must have a concrete return type");
 }
 
-const Op = enum { map, flat_map, tap, map_error, recover, on_error, on_exit, bracket };
+const Op = enum { map, flat_map, tap, tap_error, map_error, recover, catch_if, on_error, on_exit, bracket };
 
-fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: anytype, comptime release: anytype) type {
+fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: anytype, comptime extra: anytype) type {
     checkContext(Ctx);
     const R = returnType(f);
-    if (op == .bracket and returnType(release) != void)
+    if (op == .bracket and returnType(extra) != void)
         @compileError("release must handle cleanup errors and return void");
     const A = switch (op) {
         .map => R,
@@ -291,8 +321,12 @@ fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: an
         else => Prev.Failure,
     };
     switch (op) {
-        .flat_map, .tap, .bracket => if (R.Failure != E)
+        .flat_map, .tap, .tap_error, .bracket => if (R.Failure != E)
             @compileError("use mapError to give both effects the same failure type"),
+        .catch_if => {
+            if (returnType(extra) != bool) @compileError("catchIf predicate must return bool");
+            if (R.Value != A or R.Failure != E) @compileError("catchIf handler must preserve both channel types");
+        },
         .recover => if (R.Value != A)
             @compileError("recover must produce the original success type"),
         .on_error, .on_exit => if (R != void)
@@ -303,6 +337,15 @@ fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: an
     return Plan(A, E, struct {
         prev: Prev,
         ctx: Ctx,
+
+        fn afterTap(input: Exit(A, E), observed: anytype) Exit(A, E) {
+            return switch (observed) {
+                .success => input,
+                .failure => |err| .{ .failure = err },
+                .defect => |msg| .{ .defect = msg },
+                .interrupted => |id| .{ .interrupted = id },
+            };
+        }
 
         fn eval(self: *const @This()) Exit(A, E) {
             const input = self.prev.run();
@@ -317,20 +360,17 @@ fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: an
                 .failure => |err| switch (op) {
                     .map_error => .{ .failure = f(ctx, err) },
                     .recover => f(ctx, err).run(),
+                    .catch_if => if (extra(ctx, err)) f(ctx, err).run() else input,
+                    .tap_error => afterTap(input, f(ctx, err).run()),
                     else => .{ .failure = err },
                 },
                 .success => |value| switch (op) {
                     .map => .{ .success = f(ctx, value) },
                     .flat_map => f(ctx, value).run(),
-                    .tap => switch (f(ctx, value).run()) {
-                        .success => input,
-                        .failure => |err| .{ .failure = err },
-                        .defect => |msg| .{ .defect = msg },
-                        .interrupted => |id| .{ .interrupted = id },
-                    },
+                    .tap => afterTap(input, f(ctx, value).run()),
                     .bracket => blk: {
                         const exit = f(ctx, value).run();
-                        release(ctx, value, exit);
+                        extra(ctx, value, exit);
                         break :blk exit;
                     },
                     else => .{ .success = value },
