@@ -89,3 +89,12 @@ reject wrongService "expected type '*const u16'" <<'ZIG'
 const Key = struct { pub const Service = *const u16; };
 test { const n: u8 = 1; _ = N.succeed(0).provideService(Key, &n).run(); }
 ZIG
+reject groupInput 'all expects a tuple or struct of plans' <<'ZIG'
+test { _ = fx.all(u16, [_]N{N.succeed(0)}).run(); }
+ZIG
+reject groupField 'all expects a plan in field count' <<'ZIG'
+test { _ = fx.all(u16, .{ .count = @as(u8, 0) }).run(); }
+ZIG
+reject groupFailure 'use mapError to give all plans the same failure type' <<'ZIG'
+test { _ = fx.all(u16, .{ N.succeed(0), fx.Effect(u8, u32).succeed(1) }).run(); }
+ZIG

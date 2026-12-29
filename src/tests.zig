@@ -719,3 +719,56 @@ test "success, failure and resource callbacks return plans that inherit the call
     try t.expectEqual(&value, resource.provideService(Primary, &value).run().success);
     try t.expect(released);
 }
+
+test "all retains tuple positions, field names and heterogeneous types" {
+    const text = fx.Effect([]const u8, Fault).succeed("ready");
+    const tick = Num.succeed(7);
+    const pair = fx.all(Fault, .{ text, tick });
+    const values = pair.run().success;
+    try t.expectEqualStrings("ready", values[0]);
+    try t.expectEqual(7, values[1]);
+    const record = fx.all(Fault, .{ .count = tick, .describe = pair, .empty = tick.asVoid() });
+    const fields = record.run().success;
+    try t.expectEqual(7, fields.count);
+    try t.expectEqualStrings("ready", fields.describe[0]);
+    try t.expectEqual(7, fields.describe[1]);
+    try t.expectEqual({}, fields.empty);
+    try t.expect(fx.all(Fault, .{}).run() == .success);
+    try t.expect(fx.all(Fault, struct {}{}).run() == .success);
+}
+
+test "all runs lazily in declaration order and preserves the first unsuccessful exit" {
+    const State = struct {
+        count: u8 = 0,
+        fn next(self: *@This()) u8 {
+            self.count += 1;
+            return self.count;
+        }
+    };
+    var state: State = .{};
+    const number = Num.sync(&state, State.next);
+    const serial = fx.all(Fault, .{ .z = number, .a = number });
+    try t.expectEqual(0, state.count);
+    const first = serial.run().success;
+    try t.expectEqual(1, first.z);
+    try t.expectEqual(2, first.a);
+    try t.expectEqual(3, serial.run().success.z);
+    try t.expectEqual(4, state.count);
+    const failed = fx.all(Fault, .{ number, Num.fail(.denied), number });
+    try t.expectEqual(Fault.denied, failed.run().failure);
+    try t.expectEqual(5, state.count);
+    try t.expectEqualStrings("stop", fx.all(Fault, .{ Num.die("stop"), number }).run().defect);
+    try t.expectEqual(12, fx.all(Fault, .{ Num.interrupt(12), number }).run().interrupted.?);
+    try t.expectEqual(5, state.count);
+}
+
+test "groups inherit the current environment and keep overrides local to a field" {
+    const inner: u8 = 8;
+    const outer: u8 = 9;
+    const read = fx.service(Primary, Fault);
+    const pair = fx.all(Fault, .{ .inner = read.provideService(Primary, &inner), .outer = read });
+    try t.expect(pair.run() == .defect);
+    const scoped = pair.provideService(Primary, &outer).run().success;
+    try t.expectEqual(&inner, scoped.inner);
+    try t.expectEqual(&outer, scoped.outer);
+}

@@ -267,6 +267,48 @@ fn Sequence(comptime First: type, comptime Second: type) type {
     });
 }
 
+/// Run the plans in a tuple or struct in field declaration order. Stop at
+/// the first unsuccessful exit. Each result keeps its own value type.
+/// Pass E explicitly so an empty group has a well-defined failure type.
+pub fn all(comptime E: type, plans: anytype) Group(@TypeOf(plans), E) {
+    return .{ .node = .{ .plans = plans } };
+}
+
+fn Group(comptime P: type, comptime E: type) type {
+    if (@typeInfo(P) != .@"struct") @compileError("all expects a tuple or struct of plans");
+    const info = @typeInfo(P).@"struct";
+    const names = info.field_names;
+    var types: [names.len]type = undefined;
+    for (names, 0..) |name, i| {
+        const OpType = @FieldType(P, name);
+        if (@typeInfo(OpType) != .@"struct" or !@hasDecl(OpType, "Value") or !@hasDecl(OpType, "Failure") or !@hasDecl(OpType, "run"))
+            @compileError("all expects a plan in field " ++ name);
+        if (OpType.Failure != E) @compileError("use mapError to give all plans the same failure type");
+        types[i] = OpType.Value;
+    }
+    const Values = if (info.is_tuple)
+        @Tuple(&types)
+    else
+        @Struct(.auto, null, names, &types, &@splat(.{}));
+
+    return Plan(Values, E, struct {
+        plans: P,
+
+        fn eval(self: *const @This(), env: Environment) Exit(Values, E) {
+            var result: Values = undefined;
+            inline for (names) |name| {
+                switch (evaluate(&@field(self.plans, name), env)) {
+                    .success => |value| @field(result, name) = value,
+                    .failure => |err| return .{ .failure = err },
+                    .defect => |message| return .{ .defect = message },
+                    .interrupted => |id| return .{ .interrupted = id },
+                }
+            }
+            return .{ .success = result };
+        }
+    });
+}
+
 /// Run f(ctx, element, index) sequentially. Each success initializes the
 /// corresponding element in results. No callbacks run until run() is called.
 /// On early exit, the written prefix remains in results. Use trivially

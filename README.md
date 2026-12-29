@@ -294,6 +294,58 @@ heap storage. Keep each service alive through every run and as long as
 a result refers to it. Use `*T` for mutable services and synchronize
 shared writes. The caller remains responsible for acquisition and release.
 
+## Read a fixed group in order
+
+Use `fx.all(E, plans)` with a tuple for positional results or a struct
+for named results. Fields can return different value types. Each plan
+must have failure type `E`, including plans that cannot fail. Pass
+`void` when no failure payload is needed.
+
+Replace the application's `src/main.zig` with the code below and run
+`zig build run`.
+
+```zig
+const std = @import("std");
+const fx = @import("effect");
+
+const Problem = enum { missing };
+const Page = struct {
+    pub const Service = *const u32;
+};
+
+pub fn main() void {
+    const title = fx.Effect([]const u8, Problem).succeed("Setup");
+    const number = fx.service(Page, Problem);
+    const summary = fx.all(Problem, .{ .title = title, .page = number });
+    const page: u32 = 8;
+    const row = summary.provideService(Page, &page).run().success;
+    std.debug.print("{s} on page {d}\n", .{ row.title, row.page.* });
+
+    const pair = fx.all(Problem, .{ title, number });
+    const fields = pair.provideService(Page, &page).run().success;
+    std.debug.print("{s} on page {d}\n", .{ fields[0], fields[1].* });
+}
+```
+
+Expect two lines on standard error.
+
+```text
+Setup on page 8
+Setup on page 8
+```
+
+Construction captures the plans. Each run evaluates them in declaration
+order and stops at the first failure, defect or interruption. An empty
+group succeeds immediately. Use `.asVoid()` to discard the result.
+For a callback parameter, `@TypeOf(summary).Value` names the generated
+struct. For a dynamic number of items, use `forEach` with a slice.
+
+Group results use stack space. Keep groups small. Earlier successes
+are discarded on an unsuccessful exit. Manage acquired resources
+separately and keep borrowed data alive until all users are done.
+This operation covers sequential `Effect.all` with one exit. Concurrent
+work and collecting multiple failures need a different implementation.
+
 ## Compatibility limits
 
 This implementation uses the native stack and exposes one exit per
@@ -312,7 +364,7 @@ failure channels before switching any user.
 
 ## Compare the runtimes
 
-To verify the fifteen compile-time diagnostics for invalid programs, run
+To verify the eighteen compile-time diagnostics for invalid programs, run
 `bash tests/negative.sh` in the library root. Each invalid example must
 fail with the expected diagnostic.
 
@@ -325,7 +377,7 @@ npm ci --prefix tests --ignore-scripts --no-fund --no-audit
 zig build parity
 ```
 
-The [test driver](tests/parity.mjs) runs 1,836 descriptions twice with
+The [test driver](tests/parity.mjs) runs 2,052 descriptions twice with
 each implementation. It compares results, failures, explicit defects,
 interruption and callback order, including failed acquisition and release after a failed use.
 It checks that construction is lazy
@@ -337,7 +389,9 @@ The error cases cover successful and failed reads, selective recovery,
 and observers that can themselves fail, die or report interruption.
 Service cases compare nested overrides, optional lookup, recovery after
 a failed inner operation and isolation between repeated runs.
-Expect `Matched 3672 runs against Effect 4.1.1`.
+Tuple and named-field cases check declaration order and the first
+unsuccessful field at each position.
+Expect `Matched 4104 runs against Effect 4.1.1`.
 
 ## Upgrade and rollback
 

@@ -5,7 +5,7 @@ const Number = fx.Effect(i32, i32);
 const Exit = fx.Exit(i32, i32);
 const Tag = enum { success, failure, defect, interrupted };
 const Request = struct {
-    kind: enum { service, chain, resource, tap, tap_error, catch_if, attempt, sequence, collect, discard },
+    kind: enum { tuple, record, service, chain, resource, tap, tap_error, catch_if, attempt, sequence, collect, discard },
     seed: i32,
     bound: bool = false,
     length: usize = 0,
@@ -115,6 +115,15 @@ const Trace = struct {
         return outcome(self.item.mode, self.item.seed);
     }
 
+    fn part(self: *Trace, comptime index: usize) Number {
+        const Callback = struct {
+            fn run(ctx: *Trace) Number {
+                return ctx.element(ctx.item.seed + @as(i32, @intCast(index)), index);
+            }
+        };
+        return Number.@"suspend"(self, Callback.run);
+    }
+
     fn element(self: *Trace, n: i32, index: usize) Number {
         self.record(([_][]const u8{ "a", "b", "c", "d" })[index]);
         return outcome(if (self.item.at == index) self.item.mode else .success, n);
@@ -197,6 +206,26 @@ pub fn main(init: std.process.Init) !void {
         var trace = Trace{ .item = item };
         const acquire = outcome(item.acquire, item.seed);
         switch (item.kind) {
+            .tuple => {
+                const group = fx.all(i32, .{ trace.part(0), trace.part(1), trace.part(2) });
+                const Sum = struct {
+                    fn total(_: void, values: @TypeOf(group).Value) i32 {
+                        return values[0] + 2 * values[1] + 3 * values[2];
+                    }
+                };
+                try trace.report(w, group.map({}, Sum.total));
+                continue;
+            },
+            .record => {
+                const group = fx.all(i32, .{ .z = trace.part(0), .a = trace.part(1), .m = trace.part(2) });
+                const Sum = struct {
+                    fn total(_: void, values: @TypeOf(group).Value) i32 {
+                        return values.z + 2 * values.a + 3 * values.m;
+                    }
+                };
+                try trace.report(w, group.map({}, Sum.total));
+                continue;
+            },
             .service => {
                 const other: i32 = 17;
                 const outer = item.seed + 1;

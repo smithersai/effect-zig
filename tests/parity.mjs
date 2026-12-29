@@ -28,6 +28,17 @@ const Limit = Context.Service('Limit')
 const Unrelated = Context.Service('Unrelated')
 
 function pipeline(item, record) {
+  if (item.kind === 'tuple' || item.kind === 'record') {
+    const part = index => E.suspend(() => {
+      record('abc'[index])
+      return outcome(index === item.at ? item.mode : 'success', item.seed + index)
+    })
+    const checksum = (x, y, z) => x + 2 * y + 3 * z
+    if (item.kind === 'tuple') {
+      return E.map(E.all([part(0), part(1), part(2)]), ([x, y, z]) => checksum(x, y, z))
+    }
+    return E.map(E.all({ z: part(0), a: part(1), m: part(2) }), row => checksum(row.z, row.a, row.m))
+  }
   if (item.kind === 'service') {
     const body = E.flatMap(E.service(Limit), n => {
       assert.equal(n, item.seed)
@@ -148,6 +159,9 @@ const inputs = []
 const modes = ['success', 'failure', 'defect', 'interrupted']
 for (const seed of [-70001, -100, -3, -2, -1, 0, 1, 42, 12345]) {
   for (const mode of modes) {
+    for (const kind of ['tuple', 'record']) {
+      for (let at = 0; at < 3; at++) inputs.push({ kind, seed, mode, at })
+    }
     for (const bound of [false, true]) inputs.push({kind: 'service', seed, mode, bound})
     for (const recover of [false, true]) inputs.push({ kind: 'chain', seed, mode, recover })
     for (const kind of ['collect', 'discard']) {
