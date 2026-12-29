@@ -5,7 +5,7 @@ const Number = fx.Effect(i32, i32);
 const Exit = fx.Exit(i32, i32);
 const Tag = enum { success, failure, defect, interrupted };
 const Request = struct {
-    kind: enum { tuple, record, service, chain, resource, tap, tap_error, catch_if, attempt, sequence, collect, discard },
+    kind: enum { scope, nested, tuple, record, service, chain, resource, tap, tap_error, catch_if, attempt, sequence, collect, discard },
     seed: i32,
     bound: bool = false,
     length: usize = 0,
@@ -136,6 +136,44 @@ const Trace = struct {
         return total;
     }
 
+    fn cleanupNamed(comptime name: []const u8) fn (*Trace, fx.ScopeExit) void {
+        return struct {
+            fn run(self: *Trace, tag: fx.ScopeExit) void {
+                switch (tag) {
+                    inline else => |value| self.record(name ++ "." ++ @tagName(value)),
+                }
+            }
+        }.run;
+    }
+
+    fn open(self: *Trace) Number {
+        self.record("open");
+        return outcome(self.item.acquire, self.item.seed);
+    }
+
+    fn handle(self: *Trace, value: i32) *const i32 {
+        std.debug.assert(value == self.item.seed * 2);
+        return &self.item.seed;
+    }
+
+    fn close(self: *Trace, ptr: *const i32, tag: fx.ScopeExit) void {
+        std.debug.assert(ptr == &self.item.seed);
+        cleanupNamed("release")(self, tag);
+    }
+
+    fn work(self: *Trace) Number {
+        return self.use(self.item.seed);
+    }
+
+    fn reportScope(self: *Trace, w: *std.Io.Writer, body: anytype) !void {
+        const before = fx.addFinalizer(i32, self, cleanupNamed("before"));
+        if (self.item.recover) {
+            try self.report(w, fx.scoped(4, before.andThen(body.recover(self, recover))));
+        } else {
+            try self.report(w, fx.scoped(4, before.andThen(body)));
+        }
+    }
+
     fn release(self: *Trace, n: i32, result: Exit) void {
         std.debug.assert(n == self.item.seed * 2);
         switch (result) {
@@ -215,6 +253,20 @@ pub fn main(init: std.process.Init) !void {
         var trace = Trace{ .item = item };
         const acquire = outcome(item.acquire, item.seed);
         switch (item.kind) {
+            .scope, .nested => {
+                const resource = fx.addFinalizer(i32, &trace, Trace.cleanupNamed("acquiring"))
+                    .andThen(Number.@"suspend"(&trace, Trace.open))
+                    .map(&trace, Trace.handle)
+                    .acquireRelease(&trace, Trace.close);
+                const action = resource.andThen(fx.addFinalizer(i32, &trace, Trace.cleanupNamed("using")))
+                    .andThen(Number.@"suspend"(&trace, Trace.work));
+                if (item.kind == .nested) {
+                    try trace.reportScope(w, fx.scoped(3, action));
+                } else {
+                    try trace.reportScope(w, action);
+                }
+                continue;
+            },
             .tuple => {
                 const group = fx.all(i32, .{ trace.part(0), trace.part(1), trace.part(2) });
                 const Sum = struct {

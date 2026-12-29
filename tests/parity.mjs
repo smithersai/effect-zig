@@ -28,6 +28,29 @@ const Limit = Context.Service('Limit')
 const Unrelated = Context.Service('Unrelated')
 
 function pipeline(item, record) {
+  if (item.kind === 'scope' || item.kind === 'nested') {
+    const cleanup = name => exit => E.sync(() => record(name + '.' + status(exit)))
+    const prepare = E.andThen(E.addFinalizer(cleanup('acquiring')), E.suspend(() => {
+      record('open')
+      return outcome(item.acquire, item.seed)
+    }))
+    const lease = E.acquireRelease(prepare, (n, exit) => {
+      assert.equal(n, item.seed * 2)
+      return cleanup('release')(exit)
+    })
+    const use = E.andThen(E.addFinalizer(cleanup('using')), E.suspend(() => {
+      record('use')
+      return outcome(item.mode, item.seed)
+    }))
+    const work = E.andThen(lease, use)
+    const body = item.kind === 'nested' ? E.scoped(work) : work
+    const handled = item.recover ? E.catch(body, n => {
+      record('recover')
+      return E.succeed(n + 42)
+    }) : body
+    return E.scoped(E.andThen(E.addFinalizer(cleanup('before')), handled))
+  }
+
   if (item.kind === 'tuple' || item.kind === 'record') {
     const part = index => E.suspend(() => {
       record('abc'[index])
@@ -188,7 +211,9 @@ for (const seed of [-70001, -100, -3, -2, -1, 0, 1, 42, 12345]) {
     }
     for (const recover of [true, false]) {
       if (mode === 'success' || mode === 'failure') inputs.push({kind: 'attempt', seed, mode, recover})
-      for (const acquire of modes) inputs.push({kind: 'catch_if', seed, mode, acquire, recover})
+      for (const kind of ['catch_if', 'scope', 'nested']) {
+        for (const acquire of modes) inputs.push({kind, seed, mode, acquire, recover})
+      }
     }
     for (const kind of ['resource', 'tap', 'tap_error', 'sequence']) {
       for (const acquire of modes) inputs.push({ kind, seed, mode, acquire })

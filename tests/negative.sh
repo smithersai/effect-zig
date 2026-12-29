@@ -101,3 +101,19 @@ ZIG
 reject hostCode "type 'u8' cannot represent integer value '256'" <<'ZIG'
 test { _ = fx.ErrorStatus{ .code = 256 }; }
 ZIG
+reject release-value 'acquireRelease requires a *T or *const T resource' <<'ZIG'
+fn release(_: void, _: u8, _: fx.ScopeExit) void {}
+test { _ = fx.scoped(1, N.succeed(1).acquireRelease({}, release)).run(); }
+ZIG
+reject release-slice 'acquireRelease requires a *T or *const T resource' <<'ZIG'
+fn release(_: void, _: []const u8, _: fx.ScopeExit) void {}
+test { _ = fx.Effect([]const u8, u16).succeed("value").acquireRelease({}, release).run(); }
+ZIG
+reject fallible-finalizer 'cleanup callbacks must return void' <<'ZIG'
+fn cleanup(_: void, _: fx.ScopeExit) error{Bad}!void {}
+test { _ = fx.addFinalizer(u16, {}, cleanup).run(); }
+ZIG
+reject fallible-release 'cleanup callbacks must return void' <<'ZIG'
+fn cleanup(_: void, _: *const u8, _: fx.ScopeExit) bool { return false; }
+test { const n: u8 = 0; _ = fx.Effect(*const u8, u16).succeed(&n).acquireRelease({}, cleanup).run(); }
+ZIG

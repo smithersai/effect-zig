@@ -11,6 +11,8 @@
 //! panic handlers, or combined causes. Report defects and interruptions
 //! explicitly. A panic or trap does not run subsequent cleanup callbacks.
 
+const std = @import("std");
+
 /// A suggested process status. The caller owns logging and termination.
 pub const HostStatus = struct {
     code: u8,
@@ -199,6 +201,15 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
             return .{ .node = .{ .prev = self, .ctx = ctx } };
         }
 
+        /// Reserve a slot before acquiring a pointer. On success register
+        /// release(ctx, pointer, exit_tag) in the nearest scope. Both borrows
+        /// must remain valid through cleanup, including after a failed use.
+        /// Give each live handle its own storage. Reusing a pointer to a
+        /// replaced handle could release the replacement more than once.
+        pub fn acquireRelease(self: Self, ctx: anytype, comptime release: anytype) Acquisition(Self, @TypeOf(ctx), release) {
+            return .{ .node = .{ .plan = self, .context = Borrow.init(ctx) } };
+        }
+
         /// Treat this effect as acquisition. Only after success, run the effect
         /// returned by use(ctx, resource), then call release(ctx, resource, exit)
         /// exactly once before returning its exit. release must return void.
@@ -207,6 +218,123 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
             return .{ .node = .{ .prev = self, .ctx = ctx } };
         }
     };
+}
+
+/// The outcome of the enclosing scope, after any recovery inside it.
+/// Values and failure types can change between registration and cleanup.
+pub const ScopeExit = enum { success, failure, defect, interrupted };
+
+/// Give each run its own bounded stack of infallible finalizers. Nested scopes
+/// close independently. Do not let references to released resources escape.
+pub fn scoped(comptime capacity: usize, plan: anytype) Scoped(capacity, @TypeOf(plan)) {
+    return .{ .node = .{ .plan = plan } };
+}
+
+fn Scoped(comptime capacity: usize, comptime P: type) type {
+    return Plan(P.Value, P.Failure, struct {
+        plan: P,
+
+        fn eval(self: *const @This(), env: Environment) Exit(P.Value, P.Failure) {
+            var storage: [capacity]Finalizer = undefined;
+            var scope = Scope{ .entries = &storage };
+            const binding = Binding{ .parent = env, .key = identity(Scope), .value = Borrow.init(&scope) };
+            const result = evaluate(&self.plan, &binding);
+            scope.close(switch (result) {
+                .success => .success,
+                .failure => .failure,
+                .defect => .defect,
+                .interrupted => .interrupted,
+            });
+            return result;
+        }
+    });
+}
+
+/// Register cleanup(ctx, exit_tag) in the nearest scope at evaluation time.
+/// ctx must remain valid until that scope closes. Missing scope or exhausted
+/// capacity produces a defect without registering the callback.
+pub fn addFinalizer(comptime E: type, ctx: anytype, comptime cleanup: anytype) Effect(void, E) {
+    const Ctx = @TypeOf(ctx);
+    if (returnType(cleanup) != void) @compileError("cleanup callbacks must return void");
+    const Thunk = struct {
+        fn release(context: Borrow, _: Borrow, tag: ScopeExit) void {
+            cleanup(context.get(Ctx), tag);
+        }
+
+        fn call(context: Borrow, env: Environment) Exit(void, E) {
+            const scope = findService(Scope, env) orelse return .{ .defect = "Missing scope" };
+            if (!scope.reserve()) return .{ .defect = "Scope full" };
+            scope.commit(.{ .context = context, .resource = .none, .release = release });
+            return .{ .success = {} };
+        }
+    };
+    return .{ .node = .{ .deferred = .{ .borrow = Borrow.init(ctx), .call = Thunk.call } } };
+}
+
+const Finalizer = struct {
+    context: Borrow,
+    resource: Borrow,
+    release: *const fn (Borrow, Borrow, ScopeExit) void,
+};
+
+const Scope = struct {
+    pub const Service = *@This();
+    entries: []Finalizer,
+    used: usize = 0,
+    reserved: usize = 0,
+
+    // An acquisition can itself register cleanup. Guarantee room before
+    // starting it, then commit in successful completion order.
+    fn reserve(self: *Scope) bool {
+        if (self.reserved == self.entries.len - self.used) return false;
+        self.reserved += 1;
+        return true;
+    }
+
+    fn commit(self: *Scope, entry: Finalizer) void {
+        self.reserved -= 1;
+        self.entries[self.used] = entry;
+        self.used += 1;
+    }
+
+    fn close(self: *Scope, tag: ScopeExit) void {
+        std.debug.assert(self.reserved == 0);
+        while (self.used > 0) {
+            self.used -= 1;
+            const entry = self.entries[self.used];
+            entry.release(entry.context, entry.resource, tag);
+        }
+    }
+};
+
+fn Acquisition(comptime P: type, comptime Ctx: type, comptime release: anytype) type {
+    const A = P.Value;
+    if (@typeInfo(A) != .pointer or @typeInfo(A).pointer.size != .one)
+        @compileError("acquireRelease requires a *T or *const T resource");
+    if (returnType(release) != void) @compileError("cleanup callbacks must return void");
+    return Plan(A, P.Failure, struct {
+        plan: P,
+        context: Borrow,
+
+        fn cleanup(context: Borrow, resource: Borrow, tag: ScopeExit) void {
+            release(context.get(Ctx), resource.get(A), tag);
+        }
+
+        fn eval(self: *const @This(), env: Environment) Exit(A, P.Failure) {
+            const scope = findService(Scope, env) orelse return .{ .defect = "Missing scope" };
+            if (!scope.reserve()) return .{ .defect = "Scope full" };
+            const result = self.plan.node.eval(env);
+            switch (result) {
+                .success => |resource| scope.commit(.{
+                    .context = self.context,
+                    .resource = Borrow.init(resource),
+                    .release = cleanup,
+                }),
+                else => scope.reserved -= 1,
+            }
+            return result;
+        }
+    });
 }
 
 /// Look up a dependency by its nominal key type on each run. The key
@@ -254,13 +382,18 @@ fn Provided(comptime P: type, comptime Key: type) type {
     });
 }
 
+fn findService(comptime Key: type, env: Environment) ?Key.Service {
+    var cursor = env;
+    while (cursor) |binding| : (cursor = binding.parent) {
+        if (binding.key == identity(Key)) return binding.value.get(Key.Service);
+    }
+    return null;
+}
+
 fn lookup(comptime Key: type, comptime E: type, comptime optional: bool) Effect(if (optional) ?Key.Service else Key.Service, E) {
     const Thunk = struct {
         fn call(_: Borrow, env: Environment) Exit(if (optional) ?Key.Service else Key.Service, E) {
-            var cursor = env;
-            while (cursor) |binding| : (cursor = binding.parent) {
-                if (binding.key == identity(Key)) return .{ .success = binding.value.get(Key.Service) };
-            }
+            if (findService(Key, env)) |value| return .{ .success = value };
             if (optional) return .{ .success = null };
             return .{ .defect = "Service not found: " ++ @typeName(Key) };
         }
@@ -540,4 +673,5 @@ fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: an
 
 test {
     _ = @import("tests.zig");
+    _ = @import("scope_test.zig");
 }

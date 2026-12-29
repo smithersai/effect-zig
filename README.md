@@ -394,6 +394,86 @@ Here a defect is a string with no metadata. There are no signal handlers,
 automatic logging or process exits.
 
 
+## Release several resources together
+
+Use `fx.scoped(capacity, plan)` when resources need to stay live across
+several steps. Replace the application's `src/main.zig` with this example
+and run `zig build run`. The simulated device must close before the final
+report, even when writing fails.
+
+```zig
+const std = @import("std");
+const fx = @import("effect");
+
+const Fault = enum { full };
+const Device = struct {
+    open: bool = false,
+
+    fn connect(self: *Device) *Device {
+        self.open = true;
+        return self;
+    }
+
+    fn close(_: void, device: *Device, tag: fx.ScopeExit) void {
+        device.open = false;
+        std.debug.print("closed after {s}\n", .{@tagName(tag)});
+    }
+
+    fn report(self: *const Device, _: fx.ScopeExit) void {
+        std.debug.print("open = {}\n", .{self.open});
+    }
+};
+
+pub fn main() void {
+    var device: Device = .{};
+    const log = fx.addFinalizer(Fault, &device, Device.report);
+    const lease = fx.Effect(*Device, Fault).sync(&device, Device.connect)
+        .acquireRelease({}, Device.close);
+    const write = fx.Effect(void, Fault).fail(.full);
+    const result = fx.scoped(2, log.andThen(lease).andThen(write)).run();
+    std.debug.print("write {s}\n", .{@tagName(result.failure)});
+}
+```
+
+Expect these lines on standard error.
+
+```text
+closed after failure
+open = false
+write full
+```
+
+Each run creates a fresh stack. Callbacks run once each, newest first.
+An acquisition reserves room before it starts and registers a release
+only on success. A failed acquisition returns its reservation. Any
+callbacks it registered while running remain active. Capacity includes
+pending acquisitions and registered callbacks. Keep the bound small
+enough for the native stack.
+
+Try changing `scoped(2,` to `scoped(1,` and printing `result.defect`
+with `{s}` in the last line. Only the report runs, with `open = false`,
+and the diagnostic is `Scope full`. The device never opened. Restore
+both lines to get the first result again. Without an enclosing scope,
+registration and acquisition return a `Missing scope` defect.
+
+- A nested scope closes before the next step in its parent. Recovery
+  inside a scope can turn a failure into success before cleanup. Recovery
+  outside runs after cleanup.
+- `fx.ScopeExit` describes the final outcome with `success`, `failure`,
+  `defect` or `interrupted`. When a release needs the full exit of one
+  operation, use `acquireUseRelease`.
+- Acquisitions return a `*T` or `*const T`. The stack copies the pointer
+  values. Keep both resources and callback contexts alive through scope
+  close. Give each live handle a separate slot. If a loop overwrites one
+  handle, all pending releases through that pointer will see its latest
+  value. Never return references to released storage, including error
+  payloads and defect messages.
+- Compose with `andThen`, `flatMap` or another plan operation. A separate
+  `run()` starts with an empty environment and cannot register cleanup in
+  its caller. Use the original runtime for asynchronous cleanup, external
+  cancellation and finalizers that can fail.
+
+
 ## Compatibility limits
 
 This implementation uses the native stack and exposes one exit per
@@ -412,7 +492,7 @@ failure channels before switching any user.
 
 ## Compare the runtimes
 
-To verify the nineteen compile-time diagnostics for invalid programs, run
+To verify the 23 compile-time diagnostics for invalid programs, run
 `bash tests/negative.sh` in the library root. Each invalid example must
 fail with the expected diagnostic.
 
@@ -425,7 +505,7 @@ npm ci --prefix tests --ignore-scripts --no-fund --no-audit
 zig build parity
 ```
 
-The [test driver](tests/parity.mjs) runs 2,052 descriptions twice with
+The [test driver](tests/parity.mjs) runs 2,628 descriptions twice with
 each implementation. It compares results, failures, explicit defects,
 interruption and callback order, including failed acquisition and release after a failed use.
 It checks that construction is lazy
@@ -435,6 +515,8 @@ The batch cases cover lengths zero through four, every failing position,
 collection and discard, with a trace of exactly which items ran.
 The error cases cover successful and failed reads, selective recovery,
 and observers that can themselves fail, die or report interruption.
+Scope cases compare cleanup after failed acquisition, nested registrations,
+recovery on either side of the scope boundary and repeated runs.
 Service cases compare nested overrides, optional lookup, recovery after
 a failed inner operation and isolation between repeated runs.
 Tuple and named-field cases check declaration order and the first
@@ -442,7 +524,7 @@ unsuccessful field at each position.
 Each run checks the default status and a custom policy against
 `Runtime.defaultTeardown` and `Runtime.getErrorReported`. The second
 run suppresses reporting under the custom policy.
-Expect `Matched 4104 runs against Effect 4.1.1`.
+Expect `Matched 5256 runs against Effect 4.1.1`.
 
 ## Upgrade and rollback
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Register bounded synchronous cleanup with `scoped`, `acquireRelease` and `addFinalizer`.
 - Derive a process code and reporting decision from an exit with `hostStatus`.
 - Run a fixed group of plans sequentially with `all`, preserving tuple positions or named fields.
 - Read required or optional services and scope borrowed dependencies to a plan.
