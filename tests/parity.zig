@@ -5,8 +5,10 @@ const Number = fx.Effect(i32, i32);
 const Exit = fx.Exit(i32, i32);
 const Tag = enum { success, failure, defect, interrupted };
 const Request = struct {
-    kind: enum { chain, resource, tap },
+    kind: enum { chain, resource, tap, sequence, collect, discard },
     seed: i32,
+    length: usize = 0,
+    at: usize = 0,
     mode: Tag,
     acquire: Tag = .success,
     recover: bool = false,
@@ -56,10 +58,25 @@ const Trace = struct {
         return outcome(self.item.mode, n);
     }
 
-    fn discard(_: void, _: i32) void {}
+    fn observe(self: *Trace, n: i32) @TypeOf(Number.succeed(0).asVoid()) {
+        return self.use(n).asVoid();
+    }
 
-    fn observe(self: *Trace, n: i32) @TypeOf(Number.succeed(0).map({}, discard)) {
-        return self.use(n).map({}, discard);
+    fn then(self: *Trace) Number {
+        self.record("second");
+        return outcome(self.item.mode, self.item.seed);
+    }
+
+    fn element(self: *Trace, n: i32, index: usize) Number {
+        self.record(([_][]const u8{ "a", "b", "c", "d" })[index]);
+        return outcome(if (self.item.at == index) self.item.mode else .success, n);
+    }
+
+    fn checksum(self: *Trace, values: []const i32) i32 {
+        self.record("checksum");
+        var total: i32 = 0;
+        for (values, 0..) |n, i| total += @as(i32, @intCast(i + 1)) * n;
+        return total;
     }
 
     fn release(self: *Trace, n: i32, result: Exit) void {
@@ -132,6 +149,23 @@ pub fn main(init: std.process.Init) !void {
         var trace = Trace{ .item = item };
         const acquire = outcome(item.acquire, item.seed);
         switch (item.kind) {
+            .sequence => {
+                const next = Number.@"suspend"(&trace, Trace.then);
+                try trace.report(w, acquire.asVoid().andThen(next));
+                continue;
+            },
+            .collect, .discard => {
+                const inputs = [_]i32{ item.seed, item.seed + 1, item.seed - 2, item.seed + 3 };
+                const slice = inputs[0..item.length];
+                if (item.kind == .discard) {
+                    try trace.report(w, fx.forEachDiscard(i32, slice, &trace, Trace.element).as(item.seed));
+                } else {
+                    var results: [4]i32 = undefined;
+                    const sequence = try fx.forEach(i32, slice, &trace, Trace.element, results[0..item.length]);
+                    try trace.report(w, sequence.map(&trace, Trace.checksum));
+                }
+                continue;
+            },
             .tap => {
                 try trace.report(w, acquire.tap(&trace, Trace.observe));
                 continue;

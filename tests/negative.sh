@@ -45,3 +45,6 @@ fn use(_: void, n: u8) N { return N.succeed(n); }
 fn bad(_: void, _: u8, _: fx.Exit(u8, u16)) error{Cleanup}!void { return error.Cleanup; }
 test { _ = N.succeed(0).acquireUseRelease({}, use, bad).run(); }
 ZIG
+reject andThen 'use mapError to give both effects the same failure type' <<'ZIG'
+test { _ = N.succeed(0).andThen(fx.Effect(void, u64).succeed({})).run(); }
+ZIG

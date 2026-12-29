@@ -361,3 +361,98 @@ test "recover can replace the failure type and its own unsuccessful exits escape
     try t.expectEqualStrings("malformed", Num.fail(.invalid).recover({}, Retry.retry).run().defect);
     try t.expectEqual(1, Num.fail(.missing).recover({}, Retry.retry).run().interrupted.?);
 }
+
+test "andThen and as preserve short circuits, borrow contexts, and change success types" {
+    const Step = struct {
+        fn increment(value: *u32) u32 {
+            value.* += 1;
+            return value.*;
+        }
+    };
+    var count: u32 = 0;
+    const second = fx.Effect(u32, Fault).sync(&count, Step.increment);
+    const chain = Num.succeed(42).asVoid().andThen(second);
+    try t.expectEqual(0, count);
+    try t.expectEqual(1, chain.run().success);
+    try t.expectEqualStrings("done", chain.as(@as([]const u8, "done")).run().success);
+    try t.expectEqual(Fault.invalid, Num.fail(.invalid).andThen(second).asVoid().run().failure);
+    try t.expectEqualStrings("stop", Num.die("stop").asVoid().andThen(second).run().defect);
+    try t.expectEqual(88, Num.interrupt(88).andThen(second).run().interrupted.?);
+    try t.expectEqual(2, count);
+}
+
+const Pass = struct {
+    visits: usize = 0,
+    stop: ?Outcome = null,
+
+    fn visit(self: *Pass, item: u8, index: usize) Num {
+        std.debug.assert(self.visits == index);
+        self.visits += 1;
+        if (index == 1) {
+            if (self.stop) |*exit| return Num.sync(exit, read);
+        }
+        return Num.succeed(item + @as(u8, @intCast(index)));
+    }
+
+    fn read(exit: *const Outcome) Outcome {
+        return exit.*;
+    }
+};
+
+test "forEach borrows inputs and destination, checks lengths, and reruns in order" {
+    var pass = Pass{};
+    var values = [_]u8{ 2, 4, 7 };
+    var results: [3]u8 = @splat(0);
+    try t.expectError(error.LengthMismatch, fx.forEach(u8, &values, &pass, Pass.visit, results[0..2]));
+    try t.expectError(error.LengthMismatch, fx.forEach(u8, values[0..1], &pass, Pass.visit, &results));
+    const empty = try fx.forEach(u8, &.{}, &pass, Pass.visit, &.{});
+    try t.expectEqual(0, empty.run().success.len);
+    try t.expect(fx.forEachDiscard(u8, &.{}, &pass, Pass.visit).run() == .success);
+    const plan = try fx.forEach(u8, &values, &pass, Pass.visit, &results);
+    try t.expectEqual(0, pass.visits);
+    const first = plan.run().success;
+    try t.expectEqualSlices(u8, &.{ 2, 5, 9 }, first);
+    try t.expectEqual(3, pass.visits);
+    try t.expect(first.ptr == results[0..].ptr);
+    pass.visits = 0;
+    values[0] = 42;
+    try t.expectEqualSlices(u8, &.{ 42, 5, 9 }, plan.run().success);
+    try t.expectEqual(42, first[0]);
+    pass.visits = 0;
+    try t.expect(fx.forEachDiscard(u8, &values, &pass, Pass.visit).run() == .success);
+    try t.expectEqual(3, pass.visits);
+}
+
+test "both traversal modes stop before constructing a later operation" {
+    const input = [_]u8{ 1, 2, 3 };
+    for ([_]Outcome{ .{ .failure = .denied }, .{ .defect = "bad" }, .{ .interrupted = 11 }, .{ .interrupted = null } }) |exit| {
+        var pass = Pass{ .stop = exit };
+        var out: [3]u8 = @splat(99);
+        const collect = try fx.forEach(u8, &input, &pass, Pass.visit, &out);
+        const discarded = fx.forEachDiscard(u8, &input, &pass, Pass.visit);
+        const result = collect.run();
+        try t.expectEqual(2, pass.visits);
+        try t.expectEqualSlices(u8, &.{ 1, 99, 99 }, &out);
+        pass.visits = 0;
+        const other = discarded.run();
+        try t.expectEqual(2, pass.visits);
+        switch (exit) {
+            .success => unreachable,
+            inline else => |payload, tag| {
+                try t.expectEqualDeep(payload, @field(result, @tagName(tag)));
+                try t.expectEqualDeep(payload, @field(other, @tagName(tag)));
+            },
+        }
+    }
+}
+
+test "discard traversal supports void success and stack usage independent of item count" {
+    const Observe = struct {
+        fn consume(_: void, _: u8, _: usize) Nothing {
+            return Nothing.succeed({});
+        }
+    };
+    const input: [100000]u8 = @splat(1);
+    const plan = fx.forEachDiscard(u8, &input, {}, Observe.consume);
+    try t.expect(plan.run() == .success);
+}

@@ -93,10 +93,13 @@ Construct a value with `succeed` or `fail`. To defer an operation, use
 Use `@"suspend"` when the callback constructs another operation.
 Each call to `run()` evaluates the whole description again.
 
-| Operation | When the callback runs |
+| Operation | Behavior |
 |---|---|
 | `map` | Transform a successful value. |
 | `flatMap` | Start another operation from a successful value. Both operations must share the same failure type. |
+| `andThen` | Run the supplied plan after a success. Both plans must share a failure type. |
+| `as` | Keep the original work and replace a success with a captured value, for example `request.as(true)`. |
+| `asVoid` | Discard a successful value and keep any failure, defect or interruption. |
 | `tap` | Run a side effect after success. Keep the input value if that effect succeeds. |
 | `mapError` | Transform a typed failure, preserving the success type. |
 | `recover` | Replace a typed failure with another operation. It must have the original success type. |
@@ -116,6 +119,56 @@ Every chain has a concrete Zig type. Let Zig infer it with `const`.
 Use `mapError` to bring distinct failure types together before
 `flatMap`. See [the public API](src/root.zig) for callback signatures.
 
+## Process a batch in order
+
+Use `fx.forEach` to run a sequence and collect its values. Replace
+`src/main.zig` in the sibling project with this example.
+
+```zig
+const std = @import("std");
+const fx = @import("effect");
+const Read = fx.Effect(u16, enum { empty });
+
+fn measure(_: void, size: u8, index: usize) Read {
+    if (size == 0) return Read.fail(.empty);
+    return Read.succeed(@as(u16, size) + @as(u16, @intCast(index)));
+}
+
+pub fn main() !void {
+    const sizes = [_]u8{ 3, 7, 12 };
+    var output: [sizes.len]u16 = undefined;
+    const batch = try fx.forEach(u8, &sizes, {}, measure, &output);
+    const values = batch.run().success;
+    std.debug.print("{d} {d} {d}\n", .{ values[0], values[1], values[2] });
+}
+```
+
+Run `zig build run`. The three input sizes are nonzero, so the example
+expects a success and prints this line on standard error.
+
+```text
+3 8 14
+```
+
+Pass the element type, input slice, context, callback and output slice.
+The slices must have equal lengths. A mismatch returns
+`error.LengthMismatch` before any callback runs. Each `run()` calls
+`measure(context, item, index)` in order, starting at zero. A failure,
+defect or interruption stops the loop before the next callback. Use a
+switch on the exit when input may be invalid.
+
+The plan borrows both slices. Keep their storage separate and alive.
+The result is a read-only view into the output buffer. Running again
+overwrites that buffer. On early exit, the successful prefix stays
+written and the remaining entries keep their old contents, which may be
+undefined. Use plain values or keep resources in a separate scope that
+can clean them up even on early exit.
+
+For side effects, `fx.forEachDiscard(u8, &sizes, {}, measure)` runs the
+same callbacks without storing results. Its success value is void.
+Neither mode starts parallel work or allocates a result array.
+
+
 ## Compatibility limits
 
 This implementation uses the native stack and exposes one exit per
@@ -132,7 +185,7 @@ failure channels before switching any user.
 
 ## Compare the runtimes
 
-To verify the five compile-time diagnostics for invalid programs, run
+To verify the six compile-time diagnostics for invalid programs, run
 `bash tests/negative.sh` in the library root. Each invalid example must
 fail with the expected diagnostic.
 
@@ -145,13 +198,15 @@ npm ci --prefix tests --ignore-scripts --no-fund --no-audit
 zig build parity
 ```
 
-The [test driver](tests/parity.mjs) runs 360 descriptions twice with
+The [test driver](tests/parity.mjs) runs 1,296 descriptions twice with
 each implementation. It compares results, failures, explicit defects,
 interruption and callback order, including failed acquisition and release after a failed use.
 It checks that construction is lazy
 and that typed recovery preserves the other exit channels. It compares
 interruption by kind because JavaScript assigns a runtime fiber ID.
-Expect `Matched 720 runs against Effect 4.1.1`.
+The batch cases cover lengths zero through four, every failing position,
+collection and discard, with a trace of exactly which items ran.
+Expect `Matched 2592 runs against Effect 4.1.1`.
 
 ## Upgrade and rollback
 

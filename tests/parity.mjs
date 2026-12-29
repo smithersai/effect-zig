@@ -25,6 +25,26 @@ function outcome(mode, n) {
 }
 
 function pipeline(item, record) {
+  if (item.kind === 'sequence') {
+    const first = E.asVoid(outcome(item.acquire, item.seed))
+    return E.andThen(first, E.suspend(() => {
+      record('second')
+      return outcome(item.mode, item.seed)
+    }))
+  }
+  if (item.kind === 'collect' || item.kind === 'discard') {
+    const n = item.seed
+    const inputs = [n, n + 1, n - 2, n + 3].slice(0, item.length)
+    const batch = E.forEach(inputs, (value, index) => {
+      record('abcd'[index])
+      return outcome(index === item.at ? item.mode : 'success', value)
+    }, { discard: item.kind === 'discard', concurrency: 1 })
+    if (item.kind === 'discard') return E.as(batch, item.seed)
+    return E.map(batch, values => {
+      record('checksum')
+      return values.reduce((sum, value, i) => sum + (i + 1) * value, 0)
+    })
+  }
   if (item.kind === 'resource' || item.kind === 'tap') {
     const acquire = outcome(item.acquire, item.seed)
     const use = n => {
@@ -82,7 +102,14 @@ const modes = ['success', 'failure', 'defect', 'interrupted']
 for (const seed of [-70001, -100, -3, -2, -1, 0, 1, 42, 12345]) {
   for (const mode of modes) {
     for (const recover of [false, true]) inputs.push({ kind: 'chain', seed, mode, recover })
-    for (const kind of ['resource', 'tap']) {
+    for (const kind of ['collect', 'discard']) {
+      for (let length = 0; length <= 4; ++length) {
+        for (let at = 0; at < Math.max(1, length); ++at) {
+          inputs.push({ kind, seed, mode, length, at })
+        }
+      }
+    }
+    for (const kind of ['resource', 'tap', 'sequence']) {
       for (const acquire of modes) inputs.push({ kind, seed, mode, acquire })
     }
   }

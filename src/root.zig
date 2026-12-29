@@ -84,6 +84,22 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
             return .{ .node = .{ .prev = self, .ctx = ctx } };
         }
 
+        /// After success run another plan, ignoring the first value.
+        pub fn andThen(self: Self, next: anytype) Sequence(Self, @TypeOf(next)) {
+            return .{ .node = .{ .first = self, .second = next } };
+        }
+
+        /// Capture a replacement for a successful value. The first plan
+        /// still runs each time, and every unsuccessful exit passes through.
+        pub fn as(self: Self, value: anytype) Sequence(Self, Effect(@TypeOf(value), E)) {
+            return self.andThen(Effect(@TypeOf(value), E).succeed(value));
+        }
+
+        /// Discard the success value without suppressing unsuccessful exits.
+        pub fn asVoid(self: Self) Sequence(Self, Effect(void, E)) {
+            return self.as({});
+        }
+
         /// Run f(ctx, value) on success. Keep the original success if that
         /// effect succeeds, otherwise propagate its failure, defect or interrupt.
         pub fn tap(self: Self, ctx: anytype, comptime f: anytype) Step(Self, @TypeOf(ctx), .tap, f, {}) {
@@ -120,6 +136,75 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
             return .{ .node = .{ .prev = self, .ctx = ctx } };
         }
     };
+}
+
+fn Sequence(comptime First: type, comptime Second: type) type {
+    if (First.Failure != Second.Failure)
+        @compileError("use mapError to give both effects the same failure type");
+    return Plan(Second.Value, First.Failure, struct {
+        first: First,
+        second: Second,
+
+        fn eval(self: *const @This()) Exit(Second.Value, First.Failure) {
+            return switch (self.first.run()) {
+                .success => self.second.run(),
+                .failure => |err| .{ .failure = err },
+                .defect => |msg| .{ .defect = msg },
+                .interrupted => |id| .{ .interrupted = id },
+            };
+        }
+    });
+}
+
+/// Run f(ctx, element, index) sequentially. Each success initializes the
+/// corresponding element in results. No callbacks run until run() is called.
+/// On early exit, the written prefix remains in results. Use trivially
+/// disposable values or manage the resources in a separate scope.
+pub fn forEach(
+    comptime T: type,
+    items: []const T,
+    ctx: anytype,
+    comptime f: anytype,
+    results: []returnType(f).Value,
+) error{LengthMismatch}!Traversal(T, @TypeOf(ctx), f, false) {
+    if (items.len != results.len) return error.LengthMismatch;
+    return .{ .node = .{ .items = items, .results = results, .ctx = ctx } };
+}
+
+/// Like forEach, with no output storage. Stop at the first unsuccessful exit.
+pub fn forEachDiscard(
+    comptime T: type,
+    items: []const T,
+    ctx: anytype,
+    comptime f: anytype,
+) Traversal(T, @TypeOf(ctx), f, true) {
+    return .{ .node = .{ .items = items, .results = {}, .ctx = ctx } };
+}
+
+fn Traversal(comptime T: type, comptime Ctx: type, comptime f: anytype, comptime discard: bool) type {
+    checkContext(Ctx);
+    const R = returnType(f);
+    const A = if (discard) void else []const R.Value;
+
+    return Plan(A, R.Failure, struct {
+        items: []const T,
+        results: if (discard) void else []R.Value,
+        ctx: Ctx,
+
+        fn eval(self: *const @This()) Exit(A, R.Failure) {
+            for (self.items, 0..) |item, i| {
+                switch (f(self.ctx, item, i).run()) {
+                    .success => |value| if (!discard) {
+                        self.results[i] = value;
+                    },
+                    .failure => |err| return .{ .failure = err },
+                    .defect => |msg| return .{ .defect = msg },
+                    .interrupted => |id| return .{ .interrupted = id },
+                }
+            }
+            return .{ .success = self.results };
+        }
+    });
 }
 
 fn checkContext(comptime Ctx: type) void {
