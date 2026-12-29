@@ -41,7 +41,13 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
 
         /// Evaluate once on the calling thread. No result is cached.
         pub fn run(self: *const Self) Exit(A, E) {
-            return self.node.eval();
+            return self.node.eval(null);
+        }
+
+        /// Supply a borrowed dependency while evaluating this plan. Further
+        /// steps chained after this call run in the surrounding environment.
+        pub fn provideService(self: Self, comptime Key: type, value: Key.Service) Provided(Self, Key) {
+            return .{ .node = .{ .plan = self, .value = value } };
         }
 
         /// Capture a value now and return a shallow copy on each run.
@@ -168,6 +174,81 @@ fn Plan(comptime A: type, comptime E: type, comptime Node: type) type {
     };
 }
 
+/// Look up a dependency by its nominal key type on each run. The key
+/// declares pub const Service = *T (or *const T). Absence is a defect.
+pub fn service(comptime Key: type, comptime E: type) Effect(Key.Service, E) {
+    return lookup(Key, E, false);
+}
+
+/// Like service, but return a successful null when no binding is in scope.
+pub fn serviceOption(comptime Key: type, comptime E: type) Effect(?Key.Service, E) {
+    return lookup(Key, E, true);
+}
+
+const Environment = ?*const Binding;
+const Binding = struct {
+    parent: Environment,
+    key: *const u8,
+    value: Borrow,
+};
+
+// One stable address per key type. Only the address is used. A mutable
+// declaration keeps identical constants from being merged by the linker.
+// Service pointers live in stack frames, never in this identity token.
+fn identity(comptime Key: type) *const u8 {
+    if (@typeInfo(Key.Service) != .pointer or @typeInfo(Key.Service).pointer.size != .one)
+        @compileError("a service must be a borrowed *T or *const T");
+    const Token = struct {
+        // Capture the key inside this declaration. Otherwise Zig can reuse
+        // the same anonymous container for multiple specializations.
+        const Tag = Key;
+        var address: u8 = 0;
+    };
+    return &Token.address;
+}
+
+fn Provided(comptime P: type, comptime Key: type) type {
+    return Plan(P.Value, P.Failure, struct {
+        plan: P,
+        value: Key.Service,
+
+        fn eval(self: *const @This(), env: Environment) Exit(P.Value, P.Failure) {
+            const binding = Binding{ .parent = env, .key = identity(Key), .value = Borrow.init(self.value) };
+            return self.plan.node.eval(&binding);
+        }
+    });
+}
+
+fn lookup(comptime Key: type, comptime E: type, comptime optional: bool) Effect(if (optional) ?Key.Service else Key.Service, E) {
+    const Thunk = struct {
+        fn call(_: Borrow, env: Environment) Exit(if (optional) ?Key.Service else Key.Service, E) {
+            var cursor = env;
+            while (cursor) |binding| : (cursor = binding.parent) {
+                if (binding.key == identity(Key)) return .{ .success = binding.value.get(Key.Service) };
+            }
+            if (optional) return .{ .success = null };
+            return .{ .defect = "Service not found: " ++ @typeName(Key) };
+        }
+    };
+    return .{ .node = .{ .deferred = .{ .borrow = .none, .call = Thunk.call } } };
+}
+
+// Preserve the run() contract for existing user-defined operations.
+// Only native plans can consume the internal service environment.
+// Borrow the operation in place. Its result can point into its storage.
+fn evaluate(plan: anytype, env: Environment) @TypeOf(plan.*.run()) {
+    const P = @TypeOf(plan.*);
+    if (@typeInfo(P) == .pointer and @typeInfo(P).pointer.size == .one)
+        return evaluate(plan.*, env);
+    if (@typeInfo(P) == .@"struct" and @hasField(P, "node") and
+        @hasDecl(P, "Value") and @hasDecl(P, "Failure") and
+        P == Plan(P.Value, P.Failure, @TypeOf(plan.node)))
+    {
+        return plan.node.eval(env);
+    }
+    return plan.*.run();
+}
+
 fn Sequence(comptime First: type, comptime Second: type) type {
     if (First.Failure != Second.Failure)
         @compileError("use mapError to give both effects the same failure type");
@@ -175,9 +256,9 @@ fn Sequence(comptime First: type, comptime Second: type) type {
         first: First,
         second: Second,
 
-        fn eval(self: *const @This()) Exit(Second.Value, First.Failure) {
-            return switch (self.first.run()) {
-                .success => self.second.run(),
+        fn eval(self: *const @This(), env: Environment) Exit(Second.Value, First.Failure) {
+            return switch (self.first.node.eval(env)) {
+                .success => evaluate(&self.second, env),
                 .failure => |err| .{ .failure = err },
                 .defect => |msg| .{ .defect = msg },
                 .interrupted => |id| .{ .interrupted = id },
@@ -221,9 +302,9 @@ fn Traversal(comptime T: type, comptime Ctx: type, comptime f: anytype, comptime
         results: if (discard) void else []R.Value,
         ctx: Ctx,
 
-        fn eval(self: *const @This()) Exit(A, R.Failure) {
+        fn eval(self: *const @This(), env: Environment) Exit(A, R.Failure) {
             for (self.items, 0..) |item, i| {
-                switch (f(self.ctx, item, i).run()) {
+                switch (evaluate(&f(self.ctx, item, i), env)) {
                     .success => |value| if (!discard) {
                         self.results[i] = value;
                     },
@@ -272,15 +353,15 @@ fn Leaf(comptime A: type, comptime E: type) type {
         fixed: Out,
         deferred: struct {
             borrow: Borrow,
-            call: *const fn (Borrow) Out,
+            call: *const fn (Borrow, Environment) Out,
         },
 
         fn deferCall(ctx: anytype, comptime f: anytype, comptime suspended: bool) @This() {
             const Ctx = @TypeOf(ctx);
             const Thunk = struct {
-                fn call(borrow: Borrow) Out {
+                fn call(borrow: Borrow, env: Environment) Out {
                     const result = f(borrow.get(Ctx));
-                    if (suspended) return result.run();
+                    if (suspended) return evaluate(&result, env);
                     if (@TypeOf(result) == Out) return result;
                     return .{ .success = result };
                 }
@@ -288,10 +369,10 @@ fn Leaf(comptime A: type, comptime E: type) type {
             return .{ .deferred = .{ .borrow = Borrow.init(ctx), .call = Thunk.call } };
         }
 
-        fn eval(self: *const @This()) Out {
+        fn eval(self: *const @This(), env: Environment) Out {
             return switch (self.*) {
                 .fixed => |exit| exit,
-                .deferred => |action| action.call(action.borrow),
+                .deferred => |action| action.call(action.borrow, env),
             };
         }
     };
@@ -347,8 +428,8 @@ fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: an
             };
         }
 
-        fn eval(self: *const @This()) Exit(A, E) {
-            const input = self.prev.run();
+        fn eval(self: *const @This(), env: Environment) Exit(A, E) {
+            const input = self.prev.node.eval(env);
             const ctx = self.ctx;
             if (op == .on_exit or op == .on_error) {
                 if (op == .on_exit or input != .success) f(ctx, input);
@@ -359,17 +440,17 @@ fn Step(comptime Prev: type, comptime Ctx: type, comptime op: Op, comptime f: an
                 .interrupted => |id| .{ .interrupted = id },
                 .failure => |err| switch (op) {
                     .map_error => .{ .failure = f(ctx, err) },
-                    .recover => f(ctx, err).run(),
-                    .catch_if => if (extra(ctx, err)) f(ctx, err).run() else input,
-                    .tap_error => afterTap(input, f(ctx, err).run()),
+                    .recover => evaluate(&f(ctx, err), env),
+                    .catch_if => if (extra(ctx, err)) evaluate(&f(ctx, err), env) else input,
+                    .tap_error => afterTap(input, evaluate(&f(ctx, err), env)),
                     else => .{ .failure = err },
                 },
                 .success => |value| switch (op) {
                     .map => .{ .success = f(ctx, value) },
-                    .flat_map => f(ctx, value).run(),
-                    .tap => afterTap(input, f(ctx, value).run()),
+                    .flat_map => evaluate(&f(ctx, value), env),
+                    .tap => afterTap(input, evaluate(&f(ctx, value), env)),
                     .bracket => blk: {
-                        const exit = f(ctx, value).run();
+                        const exit = evaluate(&f(ctx, value), env);
                         extra(ctx, value, exit);
                         break :blk exit;
                     },

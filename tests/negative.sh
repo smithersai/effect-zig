@@ -77,3 +77,15 @@ fn accept(_: void, _: u16) bool { return true; }
 fn other(_: void, _: u16) fx.Effect(u8, u8) { return fx.Effect(u8, u8).fail(1); }
 test { _ = N.fail(1).catchIf({}, accept, other).run(); }
 ZIG
+reject serviceValue 'a service must be a borrowed *T or *const T' <<'ZIG'
+const Key = struct { pub const Service = u8; };
+test { _ = fx.service(Key, u16).run(); }
+ZIG
+reject serviceConst "cast discards const qualifier" <<'ZIG'
+const Key = struct { pub const Service = *u8; };
+test { const n: u8 = 1; _ = N.succeed(0).provideService(Key, &n).run(); }
+ZIG
+reject wrongService "expected type '*const u16'" <<'ZIG'
+const Key = struct { pub const Service = *const u16; };
+test { const n: u8 = 1; _ = N.succeed(0).provideService(Key, &n).run(); }
+ZIG

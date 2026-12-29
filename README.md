@@ -233,11 +233,74 @@ succeeds, the original failure continues. If it fails, reports a defect
 or reports an interruption, the new exit takes its place. Position
 `catchIf` after the observer to match the resulting failure.
 
+## Supply a dependency
+
+A computation can read a service without passing that argument through
+each callback. Give each service its own Zig key type. Its public
+`Service` declaration specifies a pointer borrowed from the provider.
+
+Replace the example application's `src/main.zig` with the following code
+and run `zig build run`.
+
+```zig
+const std = @import("std");
+const fx = @import("effect");
+
+const Limit = struct {
+    pub const Service = *const usize;
+};
+
+fn remaining(_: void, quota: *const usize) usize {
+    return quota.* -| 2;
+}
+
+pub fn main() void {
+    var daily: usize = 12;
+    const preview: usize = 5;
+    const check = fx.service(Limit, void).map({}, remaining);
+    const normal = check.provideService(Limit, &daily);
+    const trial = check.provideService(Limit, &preview).provideService(Limit, &daily);
+    std.debug.print("normal {d} preview {d}\n", .{ normal.run().success, trial.run().success });
+    daily = 9;
+    std.debug.print("updated {d}\n", .{normal.run().success});
+}
+```
+
+Expect this output on standard error.
+
+```text
+normal 10 preview 3
+updated 7
+```
+
+`fx.service(Key, E)` produces the pointer at evaluation time. A missing
+service produces a defect with the Zig key name. Use
+`fx.serviceOption(Key, E)` for a successful optional pointer that is
+`null` when absent. The failure type `E` lets these reads compose with
+the rest of your plan. Two key types can use the same pointer type
+independently. Import the same key type wherever a service is shared.
+
+The closest provider around a read wins. In the example, the preview
+limit applies only inside the first `provideService`. A later step in
+`first.provideService(Key, ptr).andThen(second)` sees the surrounding
+bindings. To give both steps the service, write
+`first.andThen(second).provideService(Key, ptr)`. A new `run()` starts
+with no bindings, even inside a callback. Return a plan from `flatMap`
+or `@"suspend"` to inherit the caller's bindings. An external operation
+that implements only `run()` receives no bindings.
+
+Lookup walks the active providers from the inside out. It allocates no
+heap storage. Keep each service alive through every run and as long as
+a result refers to it. Use `*T` for mutable services and synchronize
+shared writes. The caller remains responsible for acquisition and release.
+
 ## Compatibility limits
 
 This implementation uses the native stack and exposes one exit per
 operation. Use bounded chains. It has no fiber scheduler, asynchronous
-interruption, service registry, stream support or combined causes.
+interruption, Layer construction, stream support or combined causes.
+Service keys are Zig types. There is no string-key registry or automatic
+check that every dependency is provided.
 Interruption is an explicit value. A defect is an explicit diagnostic
 slice. Zig traps and panics are never caught. They can prevent cleanup.
 
@@ -249,7 +312,7 @@ failure channels before switching any user.
 
 ## Compare the runtimes
 
-To verify the twelve compile-time diagnostics for invalid programs, run
+To verify the fifteen compile-time diagnostics for invalid programs, run
 `bash tests/negative.sh` in the library root. Each invalid example must
 fail with the expected diagnostic.
 
@@ -262,7 +325,7 @@ npm ci --prefix tests --ignore-scripts --no-fund --no-audit
 zig build parity
 ```
 
-The [test driver](tests/parity.mjs) runs 1,764 descriptions twice with
+The [test driver](tests/parity.mjs) runs 1,836 descriptions twice with
 each implementation. It compares results, failures, explicit defects,
 interruption and callback order, including failed acquisition and release after a failed use.
 It checks that construction is lazy
@@ -272,7 +335,9 @@ The batch cases cover lengths zero through four, every failing position,
 collection and discard, with a trace of exactly which items ran.
 The error cases cover successful and failed reads, selective recovery,
 and observers that can themselves fail, die or report interruption.
-Expect `Matched 3528 runs against Effect 4.1.1`.
+Service cases compare nested overrides, optional lookup, recovery after
+a failed inner operation and isolation between repeated runs.
+Expect `Matched 3672 runs against Effect 4.1.1`.
 
 ## Upgrade and rollback
 

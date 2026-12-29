@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { Effect as E } from 'effect'
+import { Context, Effect as E, Option } from 'effect'
 
 const executable = process.argv[2]
 assert(executable, 'Expected a path to the native comparison executable')
@@ -24,7 +24,29 @@ function outcome(mode, n) {
   }
 }
 
+const Limit = Context.Service('Limit')
+const Unrelated = Context.Service('Unrelated')
+
 function pipeline(item, record) {
+  if (item.kind === 'service') {
+    const body = E.flatMap(E.service(Limit), n => {
+      assert.equal(n, item.seed)
+      record('inner')
+      return outcome(item.mode, n)
+    })
+    const readOuter = E.map(E.serviceOption(Limit), value => {
+      record(Option.isSome(value) ? 'present' : 'absent')
+      return Option.getOrElse(value, () => -1)
+    })
+    const first = E.provideService(body, Limit, item.seed)
+    const plan = E.catch(E.andThen(first, readOuter), n => {
+      assert.equal(n, item.seed * 3)
+      record('recover')
+      return readOuter
+    })
+    const outer = E.provideService(plan, Unrelated, 17)
+    return item.bound ? E.provideService(outer, Limit, item.seed + 1) : outer
+  }
   if (item.kind === 'attempt') {
     const operation = E.try({
       try: () => {
@@ -126,6 +148,7 @@ const inputs = []
 const modes = ['success', 'failure', 'defect', 'interrupted']
 for (const seed of [-70001, -100, -3, -2, -1, 0, 1, 42, 12345]) {
   for (const mode of modes) {
+    for (const bound of [false, true]) inputs.push({kind: 'service', seed, mode, bound})
     for (const recover of [false, true]) inputs.push({ kind: 'chain', seed, mode, recover })
     for (const kind of ['collect', 'discard']) {
       for (let length = 0; length <= 4; ++length) {

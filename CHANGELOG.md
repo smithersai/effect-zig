@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Read required or optional services and scope borrowed dependencies to a plan.
+- Wrap fallible callbacks with `attempt`, observe typed failures with `tapError` and select recoverable failures with `catchIf`.
+- Preserve pointer and slice reassignment in borrowed callback contexts.
 - Traverse a slice sequentially, either writing to a borrowed buffer or discarding each value.
 - Sequence plans with `andThen` and replace a successful result with `as` or `asVoid`.
 - Construct lazy synchronous operations with typed success and failure channels.

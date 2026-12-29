@@ -572,3 +572,150 @@ test "leaf callbacks borrow the address of a slice or pointer, including reassig
     try t.expectEqual(22, increment.run().success);
     try t.expectEqual(12, left);
 }
+
+const Primary = struct {
+    pub const Service = *const u8;
+};
+const Secondary = struct {
+    pub const Service = *const u8;
+};
+const CounterKey = struct {
+    pub const Service = *usize;
+};
+
+test "required and optional services use key identity, including keys of identical service type" {
+    const read = fx.service(Primary, Fault);
+    const optional = fx.serviceOption(Primary, Fault);
+    const n: u8 = 7;
+    const other: u8 = 8;
+    try t.expectEqualStrings("Service not found: " ++ @typeName(Primary), read.run().defect);
+    try t.expectEqual(null, optional.provideService(Secondary, &other).run().success);
+    const pair = read.provideService(Secondary, &other).provideService(Primary, &n);
+    try t.expectEqual(&n, pair.run().success);
+    try t.expectEqual(&n, optional.provideService(Primary, &n).run().success.?);
+    try t.expectEqual(null, optional.run().success);
+}
+
+test "nearest binding wins and returning from the inner plan restores the outer dependency" {
+    const read = fx.service(Primary, Fault);
+    const inner: u8 = 27;
+    const outer: u8 = 45;
+    const inspect = struct {
+        fn check(expected: *const u8, got: *const u8) Nothing {
+            return if (got == expected) Nothing.succeed({}) else Nothing.fail(.invalid);
+        }
+    }.check;
+    const nested = read.provideService(Primary, &inner).flatMap(&inner, inspect).andThen(read);
+    try t.expectEqual(&outer, nested.provideService(Primary, &outer).run().success);
+    try t.expect(nested.run() == .defect);
+}
+
+test "suspended and sequential operations borrow live services without caching or leaking a binding" {
+    const Work = struct {
+        fn bump(_: void, counter: *usize) void {
+            counter.* += 1;
+        }
+        fn current(_: void) fx.Effect(*usize, Fault) {
+            return fx.service(CounterKey, Fault);
+        }
+        fn visit(_: void, _: u8, _: usize) @TypeOf(current({}).map({}, bump)) {
+            return fx.Effect(*usize, Fault).@"suspend"({}, current).map({}, bump);
+        }
+    };
+    var counter: usize = 0;
+    const batch = fx.forEachDiscard(u8, "abcd", {}, Work.visit);
+    const plan = batch.provideService(CounterKey, &counter);
+    try t.expectEqual(0, counter);
+    try t.expect(plan.run() == .success);
+    try t.expectEqual(4, counter);
+    try t.expect(batch.run() == .defect);
+    try t.expect(plan.run() == .success);
+    try t.expectEqual(8, counter);
+}
+
+test "an existing run-only operation composes with native plans" {
+    const Adapter = struct {
+        pub const Value = u8;
+        pub const Failure = Fault;
+
+        pub fn run(_: @This()) Outcome {
+            return .{ .success = 42 };
+        }
+    };
+    try t.expectEqual(42, Num.succeed(7).andThen(Adapter{}).run().success);
+}
+
+test "a fresh run inside a callback has its own environment" {
+    const View = struct {
+        fn inspect(_: void, value: *const u8) u8 {
+            return if (fx.serviceOption(Primary, Fault).run().success == null) value.* else 0;
+        }
+    };
+    const value: u8 = 9;
+    const operation = fx.service(Primary, Fault).map({}, View.inspect).provideService(Primary, &value);
+    try t.expectEqual(9, operation.run().success);
+}
+
+test "a run-only operation may return a view of its own storage" {
+    const Inline = struct {
+        pub const Value = []const u8;
+        pub const Failure = Fault;
+        bytes: [64]u8 = @splat('x'),
+        pub fn run(self: *const @This()) fx.Exit(Value, Failure) {
+            return .{ .success = &self.bytes };
+        }
+    };
+    const plan = Num.succeed(7).andThen(Inline{});
+    const got = plan.run().success;
+    try t.expectEqual(@intFromPtr(&plan.node.second.bytes), @intFromPtr(got.ptr));
+}
+
+test "a suspended plan borrowed through a pointer inherits services" {
+    const Read = fx.Effect(Primary.Service, Fault);
+    const Forward = struct {
+        fn get(plan: *const Read) *const Read {
+            return plan;
+        }
+    };
+    const value: u8 = 99;
+    const read = fx.service(Primary, Fault);
+    const result = Read.@"suspend"(&read, Forward.get).provideService(Primary, &value).run();
+    try t.expect(result == .success);
+    try t.expectEqual(&value, result.success);
+}
+
+test "success, failure and resource callbacks return plans that inherit the caller's bindings" {
+    const Read = fx.Effect(Primary.Service, Fault);
+    const Handlers = struct {
+        fn read(_: *bool, _: u8) Read {
+            return fx.service(Primary, Fault);
+        }
+        fn onFailure(_: void, _: Fault) Read {
+            return fx.service(Primary, Fault);
+        }
+        fn accepts(_: void, err: Fault) bool {
+            return err == .missing;
+        }
+        fn release(released: *bool, _: u8, result: fx.Exit(Primary.Service, Fault)) void {
+            released.* = result == .success;
+        }
+    };
+    const value: u8 = 81;
+    var released = false;
+    const start = Num.succeed(3);
+    const fail = Read.fail(.missing);
+    const bind = start.flatMap(&released, Handlers.read);
+    try t.expectEqual(&value, bind.provideService(Primary, &value).run().success);
+    const tapped = start.tap(&released, Handlers.read);
+    try t.expectEqual(3, tapped.provideService(Primary, &value).run().success);
+    const observed = fail.tapError({}, Handlers.onFailure);
+    try t.expectEqual(Fault.missing, observed.provideService(Primary, &value).run().failure);
+    const recovered = fail.catchIf({}, Handlers.accepts, Handlers.onFailure);
+    try t.expectEqual(&value, recovered.provideService(Primary, &value).run().success);
+    const fallback = fail.recover({}, Handlers.onFailure);
+    try t.expectEqual(&value, fallback.provideService(Primary, &value).run().success);
+    const resource = start.acquireUseRelease(&released, Handlers.read, Handlers.release);
+    try t.expect(!released);
+    try t.expectEqual(&value, resource.provideService(Primary, &value).run().success);
+    try t.expect(released);
+}

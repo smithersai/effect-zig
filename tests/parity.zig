@@ -5,8 +5,9 @@ const Number = fx.Effect(i32, i32);
 const Exit = fx.Exit(i32, i32);
 const Tag = enum { success, failure, defect, interrupted };
 const Request = struct {
-    kind: enum { chain, resource, tap, tap_error, catch_if, attempt, sequence, collect, discard },
+    kind: enum { service, chain, resource, tap, tap_error, catch_if, attempt, sequence, collect, discard },
     seed: i32,
+    bound: bool = false,
     length: usize = 0,
     at: usize = 0,
     mode: Tag,
@@ -23,6 +24,13 @@ fn outcome(mode: Tag, n: i32) Number {
     };
 }
 
+const Limit = struct {
+    pub const Service = *const i32;
+};
+const Unrelated = struct {
+    pub const Service = *const i32;
+};
+
 const Trace = struct {
     item: Request,
     events: [10][]const u8 = undefined,
@@ -36,6 +44,29 @@ const Trace = struct {
     fn start(self: *Trace) Number {
         self.record("start");
         return Number.sync(self, read);
+    }
+
+    fn inner(self: *Trace, value: *const i32) Number {
+        std.debug.assert(value.* == self.item.seed);
+        self.record("inner");
+        return outcome(self.item.mode, value.*);
+    }
+
+    fn optional(self: *Trace, value: ?*const i32) i32 {
+        self.record(if (value != null) "present" else "absent");
+        return if (value) |n| n.* else -1;
+    }
+
+    const Outer = @TypeOf(fx.serviceOption(Limit, i32).map(@as(*Trace, undefined), optional));
+
+    fn readOuter(self: *Trace) Outer {
+        return fx.serviceOption(Limit, i32).map(self, optional);
+    }
+
+    fn recoverOuter(self: *Trace, err: i32) Outer {
+        std.debug.assert(err == self.item.seed * 3);
+        self.record("recover");
+        return self.readOuter();
     }
 
     fn read(self: *Trace) i32 {
@@ -166,6 +197,22 @@ pub fn main(init: std.process.Init) !void {
         var trace = Trace{ .item = item };
         const acquire = outcome(item.acquire, item.seed);
         switch (item.kind) {
+            .service => {
+                const other: i32 = 17;
+                const outer = item.seed + 1;
+                const plan = fx.service(Limit, i32)
+                    .flatMap(&trace, Trace.inner)
+                    .provideService(Limit, &item.seed)
+                    .andThen(trace.readOuter())
+                    .recover(&trace, Trace.recoverOuter)
+                    .provideService(Unrelated, &other);
+                if (item.bound) {
+                    try trace.report(w, plan.provideService(Limit, &outer));
+                } else {
+                    try trace.report(w, plan);
+                }
+                continue;
+            },
             .sequence => {
                 const next = Number.@"suspend"(&trace, Trace.then);
                 try trace.report(w, acquire.asVoid().andThen(next));
